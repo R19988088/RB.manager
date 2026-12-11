@@ -1,0 +1,26 @@
+# 构建产物
+*.exe
+*.dll
+*.test
+
+# 编译中间文件
+*.o
+*.obj
+*.a
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.res
+
+# 临时目录
+tmp/
+cgotmp/
+bin/
+
+# 编辑器 / 系统
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
