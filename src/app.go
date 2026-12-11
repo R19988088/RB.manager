@@ -89,6 +89,7 @@ type App struct {
 	info   Info
 	dirty  bool
 	hasBak bool
+	enc    string
 	title  string
 
 	status      string
@@ -168,6 +169,7 @@ const (
 )
 
 func newApp() *App {
+	go trimDecCache()
 	return &App{
 		thumbs:       map[string]*gdipImage{},
 		hoverRow:     -1,
@@ -585,6 +587,7 @@ func (a *App) loadSelection(force bool) {
 	a.seekTo = 0
 	a.coverSet(nil)
 	a.hasBak = false
+	a.enc = ""
 	a.detailBusy = true
 	a.syncEdits()
 
@@ -608,6 +611,7 @@ func (a *App) applyDetail(key string, d *detail, diff int) {
 	a.mu.Lock()
 	a.plist = d.plist
 	a.hasBak = d.hasBak
+	a.enc = d.enc
 	if !a.dirty && d.info.Title != "" {
 		a.info = d.info
 	}

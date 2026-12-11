@@ -77,6 +77,11 @@ func (o *openPkg) raw(name string) ([]byte, error) {
 }
 
 func (o *openPkg) read(name string) ([]byte, error) {
+	if o.keyIdx >= 0 {
+		if data, ok := decCacheGet(o.ref, name); ok {
+			return data, nil
+		}
+	}
 	raw, err := o.raw(name)
 	if err != nil {
 		return nil, err
@@ -84,7 +89,12 @@ func (o *openPkg) read(name string) ([]byte, error) {
 	if o.keyIdx < 0 {
 		return raw, nil
 	}
-	return bfDecipher(o.key, raw)
+	plain, err := bfDecipher(o.key, raw)
+	if err != nil {
+		return nil, err
+	}
+	decCachePut(o.ref, name, plain)
+	return plain, nil
 }
 
 func openPackage(ref pkgRef) (*openPkg, error) {
@@ -98,32 +108,45 @@ func openPackage(ref pkgRef) (*openPkg, error) {
 		zr = &cl.Reader
 		closer = cl
 	} else {
-		cl, err := zip.OpenReader(ref.Path)
-		if err != nil {
-			return nil, fmt.Errorf("无法打开压缩包: %w", err)
-		}
-		f := cl.File
-		var target *zip.File
-		for _, e := range f {
-			if e.Name == ref.Inner {
-				target = e
-				break
+		stamp, _ := pkgStamp(ref)
+		var data []byte
+		cached := false
+		if stamp != "" {
+			if b, ok := innerGet(stamp); ok {
+				data, cached = b, true
 			}
 		}
-		if target == nil {
+		if !cached {
+			cl, err := zip.OpenReader(ref.Path)
+			if err != nil {
+				return nil, fmt.Errorf("无法打开压缩包: %w", err)
+			}
+			f := cl.File
+			var target *zip.File
+			for _, e := range f {
+				if e.Name == ref.Inner {
+					target = e
+					break
+				}
+			}
+			if target == nil {
+				cl.Close()
+				return nil, fmt.Errorf("压缩包内没有 %s", ref.Inner)
+			}
+			rc, err := target.Open()
+			if err != nil {
+				cl.Close()
+				return nil, err
+			}
+			data, err = io.ReadAll(rc)
+			rc.Close()
 			cl.Close()
-			return nil, fmt.Errorf("压缩包内没有 %s", ref.Inner)
-		}
-		rc, err := target.Open()
-		if err != nil {
-			cl.Close()
-			return nil, err
-		}
-		data, err := io.ReadAll(rc)
-		rc.Close()
-		cl.Close()
-		if err != nil {
-			return nil, err
+			if err != nil {
+				return nil, err
+			}
+			if stamp != "" && len(data) > 0 {
+				innerPut(stamp, data)
+			}
 		}
 		rr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 		if err != nil {

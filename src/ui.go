@@ -854,8 +854,16 @@ func (a *App) drawEditor(g *gfx) {
 		if song.Inner != "" {
 			name += " / " + song.Inner
 		}
+		footY := L.btnRestore.Y - 27
+		footW := e.W - 40
+		// The encryption state sits on the right edge so a long file name can never cover it.
+		encW := 0.0
+		if a.enc != "" {
+			encW = 100
+			g.text(a.enc, rct{e.right() - 20 - encW, footY, encW, 20}, 9.5, false, colDim, 2, 1)
+		}
 		g.text(fmt.Sprintf("%s · %s", name, humanSize(song.Size)),
-			rct{e.X + 20, L.btnRestore.Y - 27, e.W - 40, 20}, 9.5, false, colDim, 0, 1)
+			rct{e.X + 20, footY, footW - encW - 10, 20}, 9.5, false, colDim, 0, 1)
 	}
 
 	save := L.btnSave

@@ -4,12 +4,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 )
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "-selftest" {
 		selftest(os.Args[2:])
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "-scan" {
+		scanEncryption(os.Args[2:])
 		return
 	}
 	if len(os.Args) > 2 && os.Args[1] == "-audiotest" {
@@ -23,6 +29,83 @@ func main() {
 		}
 	}
 	runUI(initial)
+}
+
+// scanEncryption classifies packages as plaintext or BFCodec and reports which key they use.
+// It never writes to the packages.
+func scanEncryption(args []string) {
+	var files []string
+	for _, p := range args {
+		abs, _ := filepath.Abs(p)
+		st, err := os.Stat(abs)
+		if err != nil {
+			fmt.Println("ERR", err)
+			continue
+		}
+		if !st.IsDir() {
+			files = append(files, abs)
+			continue
+		}
+		_ = filepath.WalkDir(abs, func(path string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			ext := strings.ToLower(filepath.Ext(path))
+			if ext == ".rb" || ext == ".zip" {
+				files = append(files, path)
+			}
+			return nil
+		})
+	}
+	sort.Strings(files)
+
+	var plain int
+	var keyed [2]int
+	var failed, total int
+	keyName := func(i int) string {
+		if i < len(rbKeyPassphrases) {
+			return rbKeyPassphrases[i]
+		}
+		return "?"
+	}
+	for _, f := range files {
+		var refs []pkgRef
+		if strings.EqualFold(filepath.Ext(f), ".zip") {
+			rs, err := listRbEntries(f)
+			if err != nil {
+				fmt.Printf("ZIP FAIL %s: %v\n", filepath.Base(f), err)
+				continue
+			}
+			refs = rs
+		} else {
+			st, _ := os.Stat(f)
+			refs = []pkgRef{{Path: f, Size: st.Size(), Mod: st.ModTime().Unix()}}
+		}
+		for _, ref := range refs {
+			total++
+			o, err := openPackage(ref)
+			if err != nil {
+				failed++
+				fmt.Printf("  FAIL %s: %v\n", ref.Display(), err)
+				continue
+			}
+			idx := o.keyIdx
+			o.Close()
+			if idx < 0 {
+				plain++
+			} else {
+				keyed[idx]++
+			}
+		}
+	}
+	fmt.Printf("\n共 %d 个包：明文 %d，口令① %d，口令② %d，失败 %d\n",
+		total, plain, keyed[0], keyed[1], failed)
+	if keyed[0] > 0 {
+		fmt.Printf("  口令① = %q\n", keyName(0))
+	}
+	if keyed[1] > 0 {
+		fmt.Printf("  口令② = %q\n", keyName(1))
+	}
 }
 
 func audiotest(path string) {

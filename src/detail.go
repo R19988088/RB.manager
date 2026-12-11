@@ -17,6 +17,7 @@ type detail struct {
 	plist   *Plist
 	art     image.Image
 	hasBak  bool
+	enc     string // 明文 / 加密 · 口令
 	charts  [3]*chartData
 	audio   string // extracted m4a path, "" when the pack has none
 	audioMs int
@@ -74,7 +75,7 @@ func (a *App) loadDetail(s Song, gen int32, diff int) {
 		if d == nil {
 			t0 := time.Now()
 			d = a.buildDetail(s)
-			uilog("detail %s built in %v", s.Key, time.Since(t0))
+			uilog("detail %s built in %v key=%s %s", s.Key, time.Since(t0), d.enc, decStatsLine())
 			a.mu.Lock()
 			a.cachePut(s.Key, d)
 			a.mu.Unlock()
@@ -114,6 +115,7 @@ func (a *App) loadChartOnly(s Song, gen int32, diff int) {
 }
 
 func (a *App) buildDetail(s Song) *detail {
+	t00 := time.Now()
 	d := &detail{}
 	ref := pkgRef{Path: s.Path, Inner: s.Inner, Size: s.Size, Mod: s.Mod}
 	o, err := openPackage(ref)
@@ -122,6 +124,7 @@ func (a *App) buildDetail(s Song) *detail {
 		return d
 	}
 	defer o.Close()
+	tOpen := time.Since(t00)
 
 	if pl, _, err := o.info(); err == nil && pl != nil {
 		d.plist = pl
@@ -130,6 +133,8 @@ func (a *App) buildDetail(s Song) *detail {
 		d.info = Info{ID: s.ID, Title: s.Title, Artist: s.Artist, Basic: s.Basic, Medium: s.Medium, Hard: s.Hard}
 	}
 	d.hasBak = o.has("info.bak")
+	d.enc = encLabel(o.keyIdx)
+	tInfo := time.Since(t00)
 
 	for _, name := range []string{"artwork2x", "artwork"} {
 		raw, err := o.read(name)
@@ -141,6 +146,7 @@ func (a *App) buildDetail(s Song) *detail {
 			break
 		}
 	}
+	tArt := time.Since(t00)
 
 	// One difficulty comes along for free; the other two wait for a click.
 	diff := a.diff
@@ -154,6 +160,7 @@ func (a *App) buildDetail(s Song) *detail {
 			}
 		}
 	}
+	tChart := time.Since(t00)
 
 	if path, err := extractAudioFrom(o, ref, "bgm"); err == nil {
 		d.audio = path
@@ -162,6 +169,10 @@ func (a *App) buildDetail(s Song) *detail {
 		d.audio = path
 		d.audioMs = m4aDurationMs(path)
 	}
+	uilog("  parts open=%v info=%v art=%v chart=%v audio=%v",
+		tOpen.Round(time.Microsecond), (tInfo - tOpen).Round(time.Microsecond),
+		(tArt - tInfo).Round(time.Microsecond), (tChart - tArt).Round(time.Microsecond),
+		(time.Since(t00) - tChart).Round(time.Microsecond))
 	return d
 }
 
