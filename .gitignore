@@ -24,3 +24,7 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+
+# 本机扫描结果（含个人曲库清单）
+铺面加密清单.csv
+scan_all.txt

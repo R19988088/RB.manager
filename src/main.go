@@ -35,7 +35,14 @@ func main() {
 // It never writes to the packages.
 func scanEncryption(args []string) {
 	var files []string
-	for _, p := range args {
+	outPath := ""
+	for i := 0; i < len(args); i++ {
+		p := args[i]
+		if p == "-o" && i+1 < len(args) {
+			outPath, _ = filepath.Abs(args[i+1])
+			i++
+			continue
+		}
 		abs, _ := filepath.Abs(p)
 		st, err := os.Stat(abs)
 		if err != nil {
@@ -63,10 +70,15 @@ func scanEncryption(args []string) {
 	var keyed [2]int
 	var failed, total int
 	keyName := func(i int) string {
-		if i < len(rbKeyPassphrases) {
+		if i >= 0 && i < len(rbKeyPassphrases) {
 			return rbKeyPassphrases[i]
 		}
-		return "?"
+		return ""
+	}
+	var report *strings.Builder
+	if outPath != "" {
+		report = &strings.Builder{}
+		report.WriteString("状态,口令,来源包,内嵌条目,包大小\n")
 	}
 	for _, f := range files {
 		var refs []pkgRef
@@ -87,6 +99,10 @@ func scanEncryption(args []string) {
 			if err != nil {
 				failed++
 				fmt.Printf("  FAIL %s: %v\n", ref.Display(), err)
+				if report != nil {
+					report.WriteString(fmt.Sprintf("无法读取,%s,\"%s\",\"%s\",%d\n",
+						csvSafe(err.Error()), csvSafe(filepath.Base(ref.Path)), csvSafe(ref.Inner), ref.Size))
+				}
 				continue
 			}
 			idx := o.keyIdx
@@ -95,6 +111,11 @@ func scanEncryption(args []string) {
 				plain++
 			} else {
 				keyed[idx]++
+			}
+			if report != nil {
+				report.WriteString(fmt.Sprintf("%s,\"%s\",\"%s\",\"%s\",%d\n",
+					encLabel(idx), csvSafe(keyName(idx)), csvSafe(filepath.Base(ref.Path)),
+					csvSafe(ref.Inner), ref.Size))
 			}
 		}
 	}
@@ -106,6 +127,18 @@ func scanEncryption(args []string) {
 	if keyed[1] > 0 {
 		fmt.Printf("  口令② = %q\n", keyName(1))
 	}
+	if report != nil {
+		// UTF-8 BOM so Excel opens the Chinese headers correctly.
+		if err := os.WriteFile(outPath, append([]byte{0xEF, 0xBB, 0xBF}, []byte(report.String())...), 0o644); err != nil {
+			fmt.Println("写清单失败:", err)
+		} else {
+			fmt.Printf("清单已写入 %s\n", outPath)
+		}
+	}
+}
+
+func csvSafe(s string) string {
+	return strings.ReplaceAll(s, "\"", "\"\"")
 }
 
 func audiotest(path string) {
