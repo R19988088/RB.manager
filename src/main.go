@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,6 +17,14 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "-scan" {
 		scanEncryption(os.Args[2:])
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "-phone" {
+		phoneDiagnose(os.Args[2:])
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "-phone-ui" {
+		phoneUIDiagnose(os.Args[2:])
 		return
 	}
 	if len(os.Args) > 2 && os.Args[1] == "-audiotest" {
@@ -140,6 +149,150 @@ func scanEncryption(args []string) {
 func csvSafe(s string) string {
 	return strings.ReplaceAll(s, "\"", "\"\"")
 }
+
+// phoneUIDiagnose drives the game's own song-select screen and prints what it
+// read. It is the console counterpart of the phone panel's refresh button:
+//
+//	RBManager.exe -phone-ui [serial]
+func phoneUIDiagnose(args []string) {
+	exe := findAdb()
+	fmt.Println("adb:", exe)
+	if exe == "" {
+		return
+	}
+	devs, err := adbDevices(exe)
+	if err != nil {
+		fmt.Println("devices:", err)
+		return
+	}
+	serial := ""
+	if len(args) > 0 {
+		serial = args[0]
+	} else {
+		for _, d := range devs {
+			if d.State == "device" {
+				serial = d.Serial
+				break
+			}
+		}
+	}
+	if serial == "" {
+		fmt.Println("没有在线设备")
+		return
+	}
+	fmt.Println("serial:", serial)
+	lib, err := uiScrape(exe, serial, func(s string) { fmt.Println(s) })
+	if err != nil {
+		fmt.Println("读取失败:", err)
+		return
+	}
+	data, _ := json.MarshalIndent(lib, "", "  ")
+	fmt.Println(string(data))
+}
+
+// phoneDiagnose is a console-only probe used when the phone UI needs debugging:
+//
+//	RBManager.exe -phone [serial]
+func phoneDiagnose(args []string) {
+	exe := findAdb()
+	fmt.Println("adb:", exe)
+	if exe == "" {
+		return
+	}
+	devs, err := adbDevices(exe)
+	if err != nil {
+		fmt.Println("devices:", err)
+		return
+	}
+	for i, d := range devs {
+		fmt.Printf("device[%d]: %s state=%s model=%s\n", i, d.Serial, d.State, d.Label())
+	}
+	serial := ""
+	if len(args) > 0 {
+		serial = args[0]
+	} else {
+		for _, d := range devs {
+			if d.State == "device" {
+				serial = d.Serial
+				break
+			}
+		}
+	}
+	if serial == "" {
+		fmt.Println("没有在线设备")
+		return
+	}
+	fmt.Println("using:", serial)
+	rbPackage = resolveRbPackage(exe, serial)
+	fmt.Println("package:", rbPackage)
+	if out, err := adbShell(exe, serial, "pm path "+rbPackage, 20*time.Second); err != nil {
+		fmt.Println("pm path:", err, out)
+	} else {
+		fmt.Println("pm path:", strings.TrimSpace(out))
+	}
+	for _, root := range []string{
+		"/sdcard/rb/songs",
+		"/sdcard/rb",
+		"/sdcard/Android/data/" + rbPackage + "/files",
+		"/sdcard/Android/data/" + rbPackage,
+		"/sdcard/ReflecBeat",
+		"/sdcard/reflectbeat",
+		"/sdcard/RB",
+		"/sdcard/动感弹珠",
+		"/sdcard/Games/ReflecBeat",
+	} {
+		files, err := adbListFiles(exe, serial, root, 45*time.Second)
+		if err != nil {
+			fmt.Printf("  %s: %v\n", root, err)
+			continue
+		}
+		fmt.Printf("  %s: %d rb\n", root, len(files))
+		for i := 0; i < len(files) && i < 5; i++ {
+			fmt.Println("    ", files[i])
+		}
+	}
+	fmt.Println("internal files (run-as):")
+	if out, err := adbShell(exe, serial, "run-as "+rbPackage+" sh -c "+shellQuote("find . -maxdepth 3 -type f 2>/dev/null | head -n 80"), 30*time.Second); err == nil {
+		fmt.Println(out)
+	} else {
+		fmt.Println("  ", err)
+	}
+	fmt.Println("score candidates:")
+	for _, p := range phoneScoreCandidates(exe, serial) {
+		fmt.Println("  ", p)
+		data, err := phoneReadFile(exe, serial, p)
+		if err != nil {
+			fmt.Println("     read:", err)
+			continue
+		}
+		fmt.Printf("     %d bytes\n", len(data))
+		if len(data) >= 16 && string(data[:16]) == "SQLite format 3\x00" {
+			scores, source, err := scoresFromSQLite(data)
+			fmt.Printf("     sqlite: %d scores, %s, err=%v\n", len(scores), source, err)
+			n := 0
+			for id, s := range scores {
+				fmt.Printf("       %d bas=%d med=%d har=%d ar=%.1f/%.1f/%.1f\n", id, s.Score[0], s.Score[1], s.Score[2], s.AR[0], s.AR[1], s.AR[2])
+				n++
+				if n >= 5 {
+					break
+				}
+			}
+		} else {
+			scores, source, err := scoresFromPrefs(data)
+			fmt.Printf("     prefs: %d scores, %s, err=%v\n", len(scores), source, err)
+			n := 0
+			for id, s := range scores {
+				fmt.Printf("       %d bas=%d med=%d har=%d ar=%.1f/%.1f/%.1f have=%v\n", id, s.Score[0], s.Score[1], s.Score[2], s.AR[0], s.AR[1], s.AR[2], s.Have)
+				n++
+				if n >= 8 {
+					break
+				}
+			}
+		}
+	}
+}
+
+func (d adbDevice) Label() string { return d.label() }
 
 func audiotest(path string) {
 	abs, _ := filepath.Abs(path)

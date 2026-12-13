@@ -24,6 +24,11 @@ type Song struct {
 	Key         string `json:"key"`
 	Path        string `json:"path"`
 	Inner       string `json:"inner"`
+	Remote      string `json:"remote,omitempty"`
+	Phone       bool   `json:"phone,omitempty"`
+	UI          bool   `json:"ui,omitempty"`
+	DirPack     bool   `json:"dirPack,omitempty"`
+	PackGroup   string `json:"packGroup,omitempty"`
 	FileName    string `json:"fileName"`
 	Pack        string `json:"pack"`
 	ID          int    `json:"id"`
@@ -41,6 +46,13 @@ type Song struct {
 	Size        int64  `json:"size"`
 	Mod         int64  `json:"mod"`
 	Err         string `json:"err,omitempty"`
+
+	// Directory-format phone packs keep their jacket and audio beside
+	// manifest.json. These are local cache paths filled by pullPhoneSong.
+	CoverRemote string `json:"-"`
+	CoverPath   string `json:"-"`
+	AudioRemote string `json:"-"`
+	AudioPath   string `json:"-"`
 }
 
 func (s Song) safeKey() string {
@@ -76,8 +88,9 @@ type App struct {
 	cw    float64
 	ch    float64
 
-	mu    sync.Mutex
-	songs []Song
+	mu         sync.Mutex
+	songs      []Song
+	localSongs []Song
 
 	scan scanState
 
@@ -109,6 +122,7 @@ type App struct {
 
 	audio        *mciPlayer
 	audioPath    string
+	audioBusy    bool
 	audioPos     int
 	audioLen     int
 	audioPlaying bool
@@ -133,17 +147,38 @@ type App struct {
 	searchText string
 	sortMode   int
 
+	phone           phoneState
+	phoneMode       bool
+	phoneLayout     bool
+	phoneNavTo      string
+	phoneNav        bool
+	newFolderMode   bool
+	groupMenuOpen   bool
+	newCategoryMode bool
+	folderMenuOpen  bool
+	dragKey         string
+	dragActive      bool
+	dragStartX      float64
+	dragStartY      float64
+	dragCat         string
+	dropCat         string
+	dropAppend      bool
+
 	pendingCover chan coverMsg
 	initialPaths []string
 
-	backdrop    *gdipImage
-	backdropKey string
+	backdrop       *gdipImage
+	backdropKey    string
 	backdropBufKey string
-	sceneDirty  bool
-	filterDue   time.Time
+	sceneDirty     bool
+	filterDue      time.Time
 
 	edits          []*editField
 	search         *editField
+	phoneWifi      *editField
+	phonePairAddr  *editField
+	phonePairCode  *editField
+	folderName     *editField
 	editBrush      uintptr
 	editBrushFocus uintptr
 	editFont       uintptr
@@ -170,7 +205,7 @@ const (
 
 func newApp() *App {
 	go trimDecCache()
-	return &App{
+	a := &App{
 		thumbs:       map[string]*gdipImage{},
 		hoverRow:     -1,
 		sel:          -1,
@@ -180,7 +215,16 @@ func newApp() *App {
 		pendingCover: make(chan coverMsg, 2),
 		detailCh:     make(chan detailMsg, 16),
 		detailCache:  map[string]*detail{},
+		phone:        newPhoneState(),
 	}
+	// The phone shelf is local: it is there before any cable is plugged in.
+	if lib := loadNewestLocalLibrary(); lib != nil {
+		a.phone.mu.Lock()
+		a.phone.lib = lib
+		a.phone.cats = lib.Cats
+		a.phone.mu.Unlock()
+	}
+	return a
 }
 
 type coverMsg struct {
@@ -215,6 +259,9 @@ func (a *App) setStatus(msg string, bad bool) {
 func (a *App) openPaths(paths []string) {
 	if len(paths) == 0 {
 		return
+	}
+	if a.phoneMode {
+		a.setPhoneMode(false)
 	}
 	a.scan.mu.Lock()
 	if a.scan.run {
@@ -277,12 +324,38 @@ func (a *App) openPaths(paths []string) {
 			return songs[i].ID < songs[j].ID
 		})
 		a.mu.Lock()
+		if a.dropAppend && len(a.songs) > 0 {
+			merged := append([]Song(nil), a.songs...)
+			have := map[string]bool{}
+			for _, s := range merged {
+				have[s.Key] = true
+			}
+			for _, s := range songs {
+				if !have[s.Key] {
+					merged = append(merged, s)
+					have[s.Key] = true
+				}
+			}
+			songs = merged
+		}
 		a.songs = songs
+		a.localSongs = songs
+		a.phoneMode = false
+		a.phoneLayout = false
+		a.dropAppend = false
 		a.mu.Unlock()
 		a.scan.mu.Lock()
 		a.scan.err = ""
 		a.scan.mu.Unlock()
 		a.applyFilter()
+		if cat := a.dropCat; cat != "" {
+			a.dropCat = ""
+			for _, s := range songs {
+				a.phoneAssignSong(s.Key, cat)
+			}
+		} else {
+			a.dropCat = ""
+		}
 		a.post(wmApp + 1)
 	}()
 }
@@ -503,6 +576,9 @@ func (a *App) applyFilter() {
 		if s.Err != "" {
 			continue
 		}
+		if a.phoneMode && !a.phoneCategoryMatch(s) {
+			continue
+		}
 		if q != "" {
 			hay := strings.ToLower(s.Title + " " + s.Kana + " " + s.Roman + " " + s.Artist + " " + s.ArtistKana + " " + s.ArtistRoman + " " + fmt.Sprint(s.ID))
 			if !strings.Contains(hay, q) {
@@ -568,11 +644,25 @@ func (a *App) loadSelection(force bool) {
 		return
 	}
 	if !force && s.Key == a.selKey {
+		// The phone library can be seeded before a directory pack's manifest
+		// is read. When the same row is clicked again, fill the panel from
+		// the now-complete row instead of leaving the detail blank.
+		if s.DirPack && (a.info.Title == "" || a.info.Artist == "") {
+			a.info.Title = s.Title
+			a.info.Kana = s.Kana
+			a.info.Roman = s.Roman
+			a.info.Artist = s.Artist
+			a.info.ArtistKana = s.ArtistKana
+			a.info.ArtistRoman = s.ArtistRoman
+			a.syncEdits()
+			a.invalidate()
+		}
 		return
 	}
 	a.selKey = s.Key
 	// The hero and the editor paint instantly from the scanned metadata; the plist,
 	// cover, chart and audio arrive right after from loadDetail.
+	hydrateDirSong(&s)
 	a.info = Info{ID: s.ID, Title: s.Title, Kana: s.Kana, Roman: s.Roman, Artist: s.Artist,
 		ArtistKana: s.ArtistKana, ArtistRoman: s.ArtistRoman, Basic: s.Basic, Medium: s.Medium,
 		Hard: s.Hard, BpmMin: s.BPM, BpmMax: s.BPMMax}
@@ -581,6 +671,7 @@ func (a *App) loadSelection(force bool) {
 	a.chartKey = ""
 	a.audioStop()
 	a.audioPath = ""
+	a.audioBusy = false
 	a.audioErr = ""
 	a.pendingPlay = -1
 	a.seeking = false
@@ -590,6 +681,61 @@ func (a *App) loadSelection(force bool) {
 	a.enc = ""
 	a.detailBusy = true
 	a.syncEdits()
+
+	if s.DirPack {
+		if st, err := os.Stat(s.Path); err != nil || st.Size() == 0 {
+			if ps := a.phoneSongByRemote(s.Remote); ps != nil {
+				a.enqueuePhoneSong(ps)
+			}
+			a.setStatus("正在读取曲包信息…", false)
+			a.invalidate()
+			return
+		}
+		// Directory packs bring their jacket/audio as separate files; the
+		// manifest cache is already a readable local path.
+		a.detailBusy = false
+		if s.CoverPath != "" {
+			if raw, err := os.ReadFile(s.CoverPath); err == nil {
+				if img, err := decodeImage(raw); err == nil {
+					if im := newGdipImage(squareArt(img)); im != nil {
+						a.coverSet(im)
+					}
+				}
+			}
+		}
+		if s.AudioPath != "" {
+			if st, err := os.Stat(s.AudioPath); err == nil && st.Size() > 0 {
+				a.audioPath = s.AudioPath
+				a.audioLen = m4aDurationMs(s.AudioPath)
+				a.audioErr = ""
+			} else if s.AudioRemote != "" {
+				a.startPhoneAudio(s)
+			}
+		} else if s.AudioRemote != "" {
+			a.startPhoneAudio(s)
+		}
+		a.invalidate()
+		return
+	}
+
+	if s.UI {
+		// UI-scraped songs have no local .rb to parse; everything the detail
+		// panel needs was already carried in the Song record.
+		a.detailBusy = false
+		a.invalidate()
+		return
+	}
+
+	if s.Phone && s.Remote != "" {
+		if st, err := os.Stat(s.Path); err != nil || st.Size() == 0 {
+			if ps := a.phoneSongByRemote(s.Remote); ps != nil {
+				a.enqueuePhoneSong(ps)
+			}
+			a.setStatus("正在从手机读取曲包…", false)
+			a.invalidate()
+			return
+		}
+	}
 
 	gen := atomic.AddInt32(&a.detailGen, 1)
 	uilog("select %s '%s' gen=%d", s.Key, s.Title, gen)
@@ -705,7 +851,7 @@ func (a *App) audioPending() bool {
 	if a.audio != nil && a.audio.open {
 		return false
 	}
-	return a.detailBusy
+	return a.audioBusy || a.detailBusy
 }
 
 // ensurePlayer opens the MCI device for the current song (UI thread only).

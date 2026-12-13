@@ -28,3 +28,10 @@ desktop.ini
 # 本机扫描结果（含个人曲库清单）
 铺面加密清单.csv
 scan_all.txt
+
+# 本地 APK 打包、反编译和截图产物（体积大，不入库）
+repack/
+_repack/
+reflecbeat-rs/
+manager-*.png
+*.exe.bak

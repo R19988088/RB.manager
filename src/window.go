@@ -17,6 +17,7 @@ const (
 	wmAppAudio    = uint32(wmApp + 5)
 	wmAppAudioIn  = uint32(wmApp + 6)
 	wmAppLoaded   = uint32(wmApp + 7)
+	wmAppPhone    = uint32(wmApp + 8)
 )
 
 const className = "RBManagerWnd"
@@ -32,6 +33,9 @@ func runUI(initial []string) {
 	a.initialPaths = initial
 	globalApp = a
 	a.createWindow()
+	// The phone shelf is the default view; it also restores the local copy
+	// when the cable is not connected.
+	a.setPhoneMode(true)
 	a.messageLoop()
 }
 
@@ -59,14 +63,27 @@ func (a *App) createWindow() {
 	scale := float64(dpi) / 96
 	ww, wh := int(1500*scale), int(920*scale)
 	var wa rect32
+	workW, workH := 0, 0
 	if ok, _, _ := pSystemParametersInfoW.Call(spiGetWorkArea, 0, uintptr(unsafe.Pointer(&wa)), 0); ok != 0 {
-		workW, workH := int(wa.Right-wa.Left), int(wa.Bottom-wa.Top)
-		if ww > workW-80 {
-			ww = workW - 80
-		}
-		if wh > workH-80 {
-			wh = workH - 80
-		}
+		workW, workH = int(wa.Right-wa.Left), int(wa.Bottom-wa.Top)
+	}
+	if workW <= 0 || workH <= 0 {
+		cx, _, _ := pGetSystemMetrics.Call(0) // SM_CXSCREEN
+		cy, _, _ := pGetSystemMetrics.Call(1) // SM_CYSCREEN
+		workW, workH = int(cx), int(cy)
+		wa = rect32{0, 0, int32(workW), int32(workH)}
+	}
+	if workW > 80 && ww > workW-40 {
+		ww = workW - 40
+	}
+	if workH > 80 && wh > workH-40 {
+		wh = workH - 40
+	}
+	if ww < 900 {
+		ww = 900
+	}
+	if wh < 600 {
+		wh = 600
 	}
 	px := int(wa.Left) + (int(wa.Right-wa.Left)-ww)/2
 	py := int(wa.Top) + (int(wa.Bottom-wa.Top)-wh)/2
@@ -226,11 +243,17 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		a.invalidateLive()
 		return 0
 	case wmAppLibrary:
+		a.computeLayout()
+		a.syncEditRects()
+		a.refreshEditVisibility()
 		a.applyFilter()
 		a.invalidate()
 		return 0
 	case wmAppDetail, wmAppChart, wmAppAudio, wmAppAudioIn, wmAppLoaded:
 		a.invalidate()
+		return 0
+	case wmAppPhone:
+		a.applyPhoneUpdate()
 		return 0
 	}
 	r, _, _ := pDefWindowProcW.Call(hwnd, msg, wp, lp)
@@ -280,9 +303,9 @@ func (a *App) invalidateRect(r rct) {
 // ---- painting ----
 
 type paintBuf struct {
-	dc  uintptr
-	bmp uintptr
-	old uintptr
+	dc   uintptr
+	bmp  uintptr
+	old  uintptr
 	w, h int
 }
 
@@ -380,6 +403,17 @@ func (a *App) applyEditFont(f *editField) {
 		return
 	}
 	fh := int32(-int(18.0 * a.scale))
+	if a.phoneMode && phoneInfoEditKey(f.key) {
+		// Phone metadata fields use the hero artist size as the single
+		// standard, so every value reads at the same weight/size.
+		fh = int32(-int(13.0 * a.scale))
+	}
+	if f.key == "__phone_wifi" {
+		fh = int32(-int(15.0 * a.scale))
+	}
+	if f.key == "__phone_pair_addr" || f.key == "__phone_pair_code" {
+		fh = int32(-int(13.0 * a.scale))
+	}
 	if fh > -14 {
 		fh = -14
 	}
@@ -396,9 +430,21 @@ func (a *App) applyEditFont(f *editField) {
 // refreshEditFonts rebuilds the shared EDIT font at the current scale. The first paint
 // happens before the real DPI is known, so this runs again once the window is measured.
 func (a *App) refreshEditFonts() {
-	all := make([]*editField, 0, len(a.edits)+1)
+	all := make([]*editField, 0, len(a.edits)+5)
 	if a.search != nil {
 		all = append(all, a.search)
+	}
+	if a.phoneWifi != nil {
+		all = append(all, a.phoneWifi)
+	}
+	if a.phonePairAddr != nil {
+		all = append(all, a.phonePairAddr)
+	}
+	if a.phonePairCode != nil {
+		all = append(all, a.phonePairCode)
+	}
+	if a.folderName != nil {
+		all = append(all, a.folderName)
 	}
 	all = append(all, a.edits...)
 	for _, f := range all {
@@ -421,6 +467,26 @@ func (a *App) createEdits() {
 	if a.search != nil {
 		a.search.key = "__search"
 		pSendMessageW.Call(a.search.hwnd, 0x1501, 0, uintptr(unsafe.Pointer(utf16Ptr("搜索曲名 / 艺术家 / ID")))) // EM_SETCUEBANNER
+	}
+	a.phoneWifi = a.newEdit(910, false, false)
+	if a.phoneWifi != nil {
+		a.phoneWifi.key = "__phone_wifi"
+		pSendMessageW.Call(a.phoneWifi.hwnd, 0x1501, 0, uintptr(unsafe.Pointer(utf16Ptr("手机 IP:端口"))))
+	}
+	a.phonePairAddr = a.newEdit(911, false, false)
+	if a.phonePairAddr != nil {
+		a.phonePairAddr.key = "__phone_pair_addr"
+		pSendMessageW.Call(a.phonePairAddr.hwnd, 0x1501, 0, uintptr(unsafe.Pointer(utf16Ptr("配对 IP:端口"))))
+	}
+	a.phonePairCode = a.newEdit(912, true, false)
+	if a.phonePairCode != nil {
+		a.phonePairCode.key = "__phone_pair_code"
+		pSendMessageW.Call(a.phonePairCode.hwnd, 0x1501, 0, uintptr(unsafe.Pointer(utf16Ptr("6 位配对码"))))
+	}
+	a.folderName = a.newEdit(913, false, false)
+	if a.folderName != nil {
+		a.folderName.key = "__folder_name"
+		pSendMessageW.Call(a.folderName.hwnd, 0x1501, 0, uintptr(unsafe.Pointer(utf16Ptr("新文件夹名"))))
 	}
 	defs := []struct {
 		key string
@@ -475,18 +541,87 @@ func insetRect(r rct, dx, dy float64) rct {
 	return rct{r.X + dx, r.Y + dy, r.W - 2*dx, r.H - 2*dy}
 }
 
+func (a *App) phoneConnected() bool {
+	a.phone.mu.Lock()
+	defer a.phone.mu.Unlock()
+	return a.phone.connected
+}
+
+func (a *App) searchVisible() bool {
+	return !(a.phoneMode && !a.phoneListReady())
+}
+
+func (a *App) showEdit(f *editField, on bool) {
+	if f == nil || f.hwnd == 0 {
+		return
+	}
+	v := uintptr(0)
+	if on {
+		v = 5
+	}
+	pShowWindow.Call(f.hwnd, v)
+}
+
+func (a *App) refreshEditVisibility() {
+	a.showEdit(a.search, a.searchVisible())
+	local := !a.phoneMode && a.selKey != ""
+	phoneMeta := a.phoneMode && a.selKey != "" && a.phoneInfoEditable()
+	for _, f := range a.edits {
+		a.showEdit(f, local || (phoneMeta && phoneInfoEditKey(f.key)))
+	}
+	panel := a.phoneMode && !a.phoneListReady()
+	a.showEdit(a.phoneWifi, panel)
+	a.showEdit(a.phonePairAddr, panel)
+	a.showEdit(a.phonePairCode, panel)
+	a.showEdit(a.folderName, a.newFolderMode)
+}
+
 func (a *App) syncEditRects() {
 	if a.search != nil {
-		a.setEditRect(a.search, insetRect(rct{a.layout.search.X - 1, a.layout.search.Y - 1, a.layout.search.W + 2, a.layout.search.H + 2}, 11, 7))
+		if a.searchVisible() {
+			a.setEditRect(a.search, insetRect(rct{a.layout.search.X - 1, a.layout.search.Y - 1, a.layout.search.W + 2, a.layout.search.H + 2}, 11, 7))
+		} else {
+			a.showEdit(a.search, false)
+		}
 	}
+	local := !a.phoneMode && a.selKey != ""
+	phoneMeta := a.phoneMode && a.selKey != "" && a.phoneInfoEditable()
 	for _, f := range a.edits {
 		r, ok := a.layout.fields[f.key]
 		if !ok {
-			pShowWindow.Call(f.hwnd, 0)
+			a.showEdit(f, false)
 			continue
 		}
-		a.setEditRect(f, insetRect(r, 12, 11))
+		if local {
+			a.setEditRect(f, insetRect(r, 12, 11))
+			continue
+		}
+		if phoneMeta && phoneInfoEditKey(f.key) {
+			// A single-line EDIT centres its line box, but the glyphs sit above
+			// that centre (no descender). Nudge the whole control down so the
+			// visible text is optically centred in the painted frame.
+			rr := rct{r.X, r.Y + 3, r.W, r.H}
+			a.setEditRect(f, rr)
+			continue
+		}
+		a.showEdit(f, false)
 	}
+	panel := a.phoneMode && !a.phoneListReady()
+	if panel {
+		a.setEditRect(a.phoneWifi, insetRect(a.layout.phoneWifi, 10, 7))
+		a.setEditRect(a.phonePairAddr, insetRect(a.layout.phonePairAddr, 10, 7))
+		a.setEditRect(a.phonePairCode, insetRect(a.layout.phonePairCode, 8, 7))
+	} else {
+		a.showEdit(a.phoneWifi, false)
+		a.showEdit(a.phonePairAddr, false)
+		a.showEdit(a.phonePairCode, false)
+	}
+	if a.newFolderMode {
+		a.setEditRect(a.folderName, insetRect(a.layout.newFolderEdit, 10, 8))
+	} else {
+		a.showEdit(a.folderName, false)
+	}
+	a.refreshEditVisibility()
 }
 
 func (a *App) setEditRect(f *editField, r rct) {
@@ -499,13 +634,18 @@ func (a *App) setEditRect(f *editField, r rct) {
 }
 
 func (a *App) showEdits(on bool) {
-	v := uintptr(0)
 	if on {
-		v = 5
+		a.refreshEditVisibility()
+		return
 	}
 	for _, f := range a.edits {
-		pShowWindow.Call(f.hwnd, v)
+		a.showEdit(f, false)
 	}
+	a.showEdit(a.search, false)
+	a.showEdit(a.phoneWifi, false)
+	a.showEdit(a.phonePairAddr, false)
+	a.showEdit(a.phonePairCode, false)
+	a.showEdit(a.folderName, false)
 }
 
 func (a *App) editText(f *editField) string {
@@ -532,12 +672,16 @@ func (a *App) onCommand(wp, lp uintptr) {
 	code := hiword(wp)
 	if code == enChange {
 		if !a.suppress {
-			a.dirty = true
 			if a.search != nil && id == 900 {
 				a.searchText = a.editText(a.search)
 				// Filtering rebuilds the cached scene, so wait for the typing to settle.
 				a.filterDue = time.Now()
+				return
 			}
+			if id >= 910 && id <= 913 {
+				return
+			}
+			a.dirty = true
 		}
 		return
 	}
