@@ -327,7 +327,7 @@ func adbPush(exe, serial, local, remote string) error {
 		args = append(args, "-s", serial)
 	}
 	args = append(args, "push", local, remote)
-	out, errs, err := adbRun(exe, 30*time.Second, args...)
+	out, errs, err := adbRun(exe, 10*time.Minute, args...)
 	if err != nil {
 		msg := strings.TrimSpace(errs)
 		if msg == "" {

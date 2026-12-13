@@ -5,10 +5,12 @@ package main
 
 import (
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	pathpkg "path"
 	"path/filepath"
@@ -121,6 +123,12 @@ type phoneState struct {
 	lib      *localLibrary
 	tree     *phoneNode
 	byRemote map[string]*phoneSong
+
+	// A drop straight onto a category first copies the packs to the phone,
+	// then assigns the uploaded remote paths once the re-scan has indexed
+	// them. Without this the new rows have no local key to attach to.
+	uploadCat     string
+	uploadRemotes []string
 
 	scores      map[int]ScoreSet
 	scoreSource string
@@ -729,6 +737,10 @@ func (a *App) startPhoneScan() {
 			a.phone.mu.Unlock()
 			return
 		}
+		cur := a.phone.cur
+		if tree.find(cur) == nil {
+			cur = ""
+		}
 		a.phone.connected = true
 		a.phone.installed = installed
 		a.phone.model = model
@@ -739,7 +751,30 @@ func (a *App) startPhoneScan() {
 		for _, ps := range allPhoneSongs(tree) {
 			a.phone.byRemote[ps.Remote] = ps
 		}
-		a.phone.cur = ""
+		// Files dropped directly on a category were copied here just before
+		// this scan. Attach the freshly indexed remote paths to that category
+		// so they do not fall back to 未归类.
+		dropCat := a.phone.uploadCat
+		dropRemotes := append([]string(nil), a.phone.uploadRemotes...)
+		a.phone.uploadCat = ""
+		a.phone.uploadRemotes = nil
+		if dropCat != "" && len(dropRemotes) > 0 {
+			cats.ensure()
+			for _, r := range dropRemotes {
+				r = strings.TrimSuffix(r, "/")
+				cats.Assign[remoteCatKey(r)] = dropCat
+				for remote := range a.phone.byRemote {
+					if remote == r || strings.HasPrefix(remote, r+"/") {
+						cats.Assign[remoteCatKey(remote)] = dropCat
+					}
+				}
+			}
+			lib.Cats = cats
+			if err := lib.save(); err != nil {
+				a.phone.lastErr = err.Error()
+			}
+		}
+		a.phone.cur = cur
 		a.phone.catSel = ""
 		a.phone.cats = cats
 		a.phone.busy = false
@@ -755,7 +790,7 @@ func (a *App) startPhoneScan() {
 		a.phone.mu.Unlock()
 
 		a.post(wmAppPhone)
-		a.requestPhoneFolder("")
+		a.requestPhoneFolder(cur)
 		// Titles and levels live in the manifests; read them once so the local
 		// library stays readable after the phone is unplugged.
 		go a.backfillPhoneMeta()
@@ -1004,6 +1039,276 @@ func validFolderName(s string) bool {
 		}
 	}
 	return true
+}
+
+func phoneImportRoot(root string) string {
+	root = strings.TrimSuffix(root, "/")
+	if pathpkg.Base(root) == "songs" {
+		root = pathpkg.Dir(root)
+	}
+	return root
+}
+
+func phonePackTargetNames(local, hash string) []string {
+	switch strings.ToLower(filepath.Ext(local)) {
+	case ".rbz":
+		return []string{"rbz-" + hash}
+	case ".osz":
+		return []string{"osz-" + hash}
+	case ".zip":
+		// A zip containing an RB+ pack becomes rb-*, a zip containing an RBZ
+		// pack becomes rbz-*; accept either.
+		return []string{"rb-" + hash, "rbz-" + hash}
+	default:
+		return []string{"rb-" + hash}
+	}
+}
+
+// phoneBatchImportPacks imports packs in one game launch. The game's
+// AutoImport reads loose *.rb files from /sdcard/rb when MainActivity starts,
+// so pushing all of them first and restarting once is much cheaper than
+// sending one VIEW intent per file and waiting for each conversion.
+func phoneBatchImportPacks(exe, serial, root string, locals []string) ([]string, int, string) {
+	importRoot := phoneImportRoot(root)
+	if _, err := adbShell(exe, serial, "mkdir -p "+shellQuote(importRoot), 20*time.Second); err != nil {
+		return nil, len(locals), err.Error()
+	}
+	type pendingPack struct {
+		local   string
+		base    string
+		targets []string
+	}
+	var pending []pendingPack
+	var done []string
+	failed := 0
+	lastErr := ""
+	seen := map[string]bool{}
+	for _, local := range locals {
+		hash, err := phonePackHash(local)
+		if err != nil {
+			failed++
+			lastErr = filepath.Base(local) + "：" + err.Error()
+			continue
+		}
+		targetNames := phonePackTargetNames(local, hash)
+		target := strings.TrimSuffix(root, "/") + "/" + targetNames[0]
+		if seen[target] {
+			continue
+		}
+		seen[target] = true
+		found := false
+		for _, name := range targetNames {
+			probe := strings.TrimSuffix(root, "/") + "/" + name
+			if out, _ := adbShell(exe, serial, "test -d "+shellQuote(probe)+" && echo yes", 15*time.Second); strings.Contains(out, "yes") {
+				done = append(done, probe)
+				found = true
+				break
+			}
+		}
+		if found {
+			continue
+		}
+		base := filepath.Base(local)
+		if err := adbPush(exe, serial, local, importRoot+"/"+base); err != nil {
+			failed++
+			lastErr = base + "：" + err.Error()
+			continue
+		}
+		pending = append(pending, pendingPack{local: local, base: base, targets: targetNames})
+	}
+	if len(pending) == 0 {
+		return done, failed, lastErr
+	}
+	// One restart for the whole batch. AutoImport sends all discovered files
+	// through the game's normal converter without any per-file adb call.
+	_, _ = adbShell(exe, serial, "am force-stop "+rbPackage, 20*time.Second)
+	if _, err := adbShell(exe, serial, "am start -n "+rbPackage+"/com.reflectbeat.MainActivity", 30*time.Second); err != nil {
+		return done, failed + len(pending), err.Error()
+	}
+	deadline := time.Now().Add(6 * time.Minute)
+	for time.Now().Before(deadline) && len(pending) > 0 {
+		time.Sleep(time.Second)
+		set := phonePackDirSet(exe, serial, root)
+		var rest []pendingPack
+		for _, p := range pending {
+			hit := ""
+			for _, name := range p.targets {
+				if set[name] {
+					hit = name
+					break
+				}
+			}
+			if hit != "" {
+				done = append(done, strings.TrimSuffix(root, "/")+"/"+hit)
+				_, _ = adbShell(exe, serial, "rm -f "+shellQuote(importRoot+"/"+p.base), 20*time.Second)
+			} else {
+				rest = append(rest, p)
+			}
+		}
+		pending = rest
+	}
+	if len(pending) > 0 {
+		failed += len(pending)
+		lastErr = fmt.Sprintf("%d 首未在 6 分钟内完成，游戏下次启动会继续导入", len(pending))
+	}
+	return done, failed, lastErr
+}
+
+func phoneIsPackFile(local string) bool {
+	switch strings.ToLower(filepath.Ext(local)) {
+	case ".rb", ".rbz", ".osz", ".zip":
+		return true
+	}
+	return false
+}
+
+func phonePackDirSet(exe, serial, root string) map[string]bool {
+	out, _ := adbShell(exe, serial, "ls -1 "+shellQuote(root)+" 2>/dev/null", 20*time.Second)
+	set := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		name := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if strings.HasPrefix(name, "rb-") || strings.HasPrefix(name, "rbz-") || strings.HasPrefix(name, "osz-") {
+			set[name] = true
+		}
+	}
+	return set
+}
+
+// phonePackHash is also the imported directory name: the game writes
+// songs/rb-<sha256 of the source .rb>, so an existing hash means this exact
+// pack was imported before and can be skipped.
+func phonePackHash(local string) (string, error) {
+	f, err := os.Open(local)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// phoneUploadPaths copies dropped files or folders into the phone folder that
+// is currently open in the library browser. A dropped folder is pushed as a
+// new subfolder; individual files keep their names.
+func (a *App) phoneUploadPaths(paths []string) {
+	a.phoneUploadPathsToCategory(paths, "")
+}
+
+// phoneUploadPathsToCategory copies loose packs to the phone and remembers
+// which category they were dropped on. startPhoneScan applies the assignment
+// after the new remote paths have been indexed.
+func (a *App) phoneUploadPathsToCategory(paths []string, catID string) {
+	a.phone.mu.Lock()
+	a.phone.uploadCat = ""
+	a.phone.uploadRemotes = nil
+	root, cur, serial := a.phone.root, a.phone.cur, a.phone.serial
+	connected := a.phone.connected
+	a.phone.mu.Unlock()
+	if !connected || root == "" {
+		a.setStatus("手机还没有连接", true)
+		return
+	}
+	if strings.HasPrefix(root, "/data/data/") {
+		a.setStatus("当前是应用私有曲库，不能直接拖入；请使用 /sdcard/rb/songs", true)
+		return
+	}
+
+	remoteDir := strings.TrimSuffix(root, "/")
+	if cur != "" {
+		remoteDir += "/" + cur
+	}
+	var items []string
+	var skipped int
+	for _, p := range paths {
+		if st, err := os.Stat(p); err == nil && (st.Mode().IsRegular() || st.IsDir()) {
+			items = append(items, p)
+		} else {
+			skipped++
+		}
+	}
+	if len(items) == 0 {
+		a.setStatus("没有可上传的文件", true)
+		return
+	}
+
+	a.setStatus(fmt.Sprintf("正在上传 %d 个文件到手机…", len(items)), false)
+	go func() {
+		exe := findAdb()
+		if exe == "" {
+			a.setStatus("未找到 adb.exe", true)
+			return
+		}
+		if _, err := adbShell(exe, serial, "mkdir -p "+shellQuote(remoteDir), 20*time.Second); err != nil {
+			a.setStatus("无法创建手机目录："+err.Error(), true)
+			return
+		}
+		ok, imported, failed := 0, 0, 0
+		lastErr := ""
+		var uploaded []string
+		var packs, others []string
+		for _, local := range items {
+			if st, err := os.Stat(local); err == nil && !st.IsDir() && phoneIsPackFile(local) {
+				packs = append(packs, local)
+			} else {
+				others = append(others, local)
+			}
+		}
+		if len(packs) > 0 {
+			newDirs, fail, ierr := phoneBatchImportPacks(exe, serial, root, packs)
+			imported += len(newDirs)
+			ok += len(newDirs)
+			uploaded = append(uploaded, newDirs...)
+			failed += fail
+			if ierr != "" {
+				lastErr = ierr
+			}
+		}
+		for _, local := range others {
+			st, err := os.Stat(local)
+			base := filepath.Base(local)
+			remote := remoteDir + "/" + base
+			if err == nil && st.IsDir() {
+				// Trailing slash tells adb to create <remoteDir>/<folder>.
+				remote = remoteDir + "/"
+			}
+			if err := adbPush(exe, serial, local, remote); err != nil {
+				failed++
+				lastErr = err.Error()
+				continue
+			}
+			ok++
+			uploaded = append(uploaded, remoteDir+"/"+base)
+		}
+		msg := fmt.Sprintf("已处理 %d 个文件到手机", ok)
+		if imported > 0 {
+			msg = fmt.Sprintf("已导入 %d 首到手机曲库", imported)
+			if ok > imported {
+				msg += fmt.Sprintf("，另上传 %d 个文件", ok-imported)
+			}
+		}
+		if skipped > 0 {
+			msg += fmt.Sprintf("，跳过 %d 个", skipped)
+		}
+		if failed > 0 {
+			msg += fmt.Sprintf("，%d 个失败", failed)
+			if lastErr != "" {
+				msg += "：" + lastErr
+			}
+			a.setStatus(msg, true)
+		} else {
+			a.setStatus(msg, false)
+		}
+		// Re-scan so the dropped packs appear in the current folder without
+		// forcing the user to leave and reopen it.
+		a.phone.mu.Lock()
+		a.phone.uploadCat = catID
+		a.phone.uploadRemotes = uploaded
+		a.phone.mu.Unlock()
+		a.startPhoneScan()
+	}()
 }
 
 // ---- metadata pull ----
@@ -1524,23 +1829,111 @@ func setPackMeta(exe, serial, pack string, fields map[string]string) error {
 	return adbPush(exe, serial, name, manifest)
 }
 
+// writeLoosePackInfo edits a single .rb package (no manifest.json). It pulls
+// the live file first so the rewrite is based on the phone copy, updates the
+// embedded info plist, writes the local cache and pushes the result back.
+func writeLoosePackInfo(exe, serial, remote, cache string, info Info) error {
+	if remote == "" {
+		return fmt.Errorf("曲包路径为空")
+	}
+	tmp, err := os.CreateTemp("", "rbmeta-*.rb")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	tmp.Close()
+	defer os.Remove(name)
+
+	if exe != "" && serial != "" {
+		if err := phoneCopyFile(exe, serial, remote, name); err != nil {
+			return err
+		}
+	} else {
+		data, err := os.ReadFile(cache)
+		if err != nil {
+			return fmt.Errorf("本地缓存不可读：%w", err)
+		}
+		if err := os.WriteFile(name, data, 0o644); err != nil {
+			return err
+		}
+	}
+
+	ref := pkgRef{Path: name}
+	o, err := openPackage(ref)
+	if err != nil {
+		return err
+	}
+	pl, _, err := o.info()
+	o.Close()
+	if err != nil {
+		return err
+	}
+	cur := infoFromPlist(pl)
+	// The phone panel edits the five text fields only. Keep BPM and chart
+	// levels from the live pack when the list row did not carry them.
+	if info.BpmMin <= 0 {
+		info.BpmMin = cur.BpmMin
+	}
+	if info.BpmMax <= 0 {
+		info.BpmMax = cur.BpmMax
+	}
+	if info.BpmMax < info.BpmMin {
+		info.BpmMax = info.BpmMin
+	}
+	if info.Basic == 0 && cur.Basic > 0 {
+		info.Basic = cur.Basic
+	}
+	if info.Medium == 0 && cur.Medium > 0 {
+		info.Medium = cur.Medium
+	}
+	if info.Hard == 0 && cur.Hard > 0 {
+		info.Hard = cur.Hard
+	}
+	info.applyTo(pl)
+	if _, err := savePackageInfo(ref, pl.Bytes(), backupStamp()); err != nil {
+		return err
+	}
+
+	out, err := os.ReadFile(name)
+	if err != nil {
+		return err
+	}
+	if cache != "" {
+		if err := os.MkdirAll(filepath.Dir(cache), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(cache, out, 0o644); err != nil {
+			return err
+		}
+	}
+	if exe == "" || serial == "" {
+		return nil
+	}
+	// Keep one rollback copy next to the live pack before replacing it.
+	_, _ = adbShell(exe, serial, "cp -f "+shellQuote(remote)+" "+shellQuote(remote+".bak"), 20*time.Second)
+	return adbPush(exe, serial, name, remote)
+}
+
 // phoneSaveMeta persists the four editable fields to the local cache, the
 // manager's library and the phone's manifest. Scores are never touched.
 func (a *App) phoneSaveMeta() {
 	s, ok := a.currentSong()
-	if !ok || !s.DirPack {
-		a.setStatus("只有目录型曲包可以修改元数据", true)
+	if !ok {
 		return
 	}
 	fields := a.readPhoneMeta()
-	pack := pathpkg.Dir(s.Remote)
-
-	// In-memory view first, so the panel updates even when the phone is away.
+	if strings.TrimSpace(fields["title"]) == "" {
+		a.setStatus("曲名不能为空", true)
+		a.invalidate()
+		return
+	}
 	a.info.Title = fields["title"]
 	a.info.Kana = fields["titleKana"]
 	a.info.Roman = fields["titleRoman"]
 	a.info.Artist = fields["artist"]
 	a.info.ArtistKana = fields["artistKana"]
+
+	// In-memory view first, so the panel updates even when the phone is away.
 	a.mu.Lock()
 	for i := range a.songs {
 		if a.songs[i].Key != s.Key {
@@ -1553,9 +1946,6 @@ func (a *App) phoneSaveMeta() {
 		a.songs[i].ArtistKana = a.info.ArtistKana
 	}
 	a.mu.Unlock()
-
-	// The pulled manifest doubles as the local cache; keep it consistent.
-	localErr := writeManifestFields(s.Path, fields)
 
 	a.phone.mu.Lock()
 	if lib := a.phone.lib; lib != nil {
@@ -1571,25 +1961,42 @@ func (a *App) phoneSaveMeta() {
 	exe, serial := a.phone.adbPath, a.phone.serial
 	a.phone.mu.Unlock()
 
+	var localErr error
+	if s.DirPack {
+		pack := pathpkg.Dir(s.Remote)
+		// The pulled manifest doubles as the local cache; keep it consistent.
+		localErr = writeManifestFields(s.Path, fields)
+		if exe != "" && serial != "" {
+			if err := setPackMeta(exe, serial, pack, fields); err != nil {
+				a.setStatus("写入手机失败："+err.Error(), true)
+				a.invalidate()
+				return
+			}
+		}
+	} else {
+		localErr = writeLoosePackInfo(exe, serial, s.Remote, s.Path, a.info)
+		if localErr != nil {
+			a.setStatus("写入曲包失败："+localErr.Error(), true)
+			a.invalidate()
+			return
+		}
+	}
+
+	a.dirty = false
+	a.syncEdits()
 	if exe == "" || serial == "" {
-		a.dirty = false
-		a.syncEdits()
 		if localErr != nil {
 			a.setStatus("已改本地缓存，但未连接手机："+localErr.Error(), true)
+		} else if s.DirPack {
+			a.setStatus("已保存到本地缓存；连接手机后点「保存元数据」写入曲包", false)
 		} else {
 			a.setStatus("已保存到本地缓存；连接手机后点「保存元数据」写入曲包", false)
 		}
-		a.invalidate()
-		return
+	} else if s.DirPack {
+		a.setStatus("已保存到手机曲包："+pathpkg.Base(pathpkg.Dir(s.Remote)), false)
+	} else {
+		a.setStatus("已保存到手机曲包："+pathpkg.Base(s.Remote), false)
 	}
-	if err := setPackMeta(exe, serial, pack, fields); err != nil {
-		a.setStatus("写入手机失败："+err.Error(), true)
-		a.invalidate()
-		return
-	}
-	a.dirty = false
-	a.syncEdits()
-	a.setStatus("已保存到手机曲包："+pathpkg.Base(pack), false)
 	a.invalidate()
 }
 

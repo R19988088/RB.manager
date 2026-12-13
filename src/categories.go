@@ -32,11 +32,12 @@ type categoryFile struct {
 	Packs       map[string]string `json:"packs"`
 	OrigGroups  map[string]string `json:"origGroups"`
 	PackGroups  map[string]string `json:"packGroups,omitempty"`
+	Titles      map[string]string `json:"titles,omitempty"`
 	Initialized bool              `json:"initialized"`
 }
 
 func newCategoryFile() categoryFile {
-	return categoryFile{Assign: map[string]string{}, Packs: map[string]string{}, OrigGroups: map[string]string{}, PackGroups: map[string]string{}}
+	return categoryFile{Assign: map[string]string{}, Packs: map[string]string{}, OrigGroups: map[string]string{}, PackGroups: map[string]string{}, Titles: map[string]string{}}
 }
 
 func (c *categoryFile) ensure() {
@@ -51,6 +52,9 @@ func (c *categoryFile) ensure() {
 	}
 	if c.PackGroups == nil {
 		c.PackGroups = map[string]string{}
+	}
+	if c.Titles == nil {
+		c.Titles = map[string]string{}
 	}
 }
 
@@ -296,9 +300,33 @@ func (a *App) phoneCategoryMatch(s Song) bool {
 	if sel == "" {
 		return true
 	}
-	cat := a.phone.cats.Assign[fmt.Sprint(s.ID)]
-	if cat != "" {
+	cats := a.phone.cats
+	key := songCatKey(s)
+	if cat, ok := cats.Assign[key]; ok {
 		return cat == sel
+	}
+	if s.Remote != "" {
+		if cat, ok := cats.Assign[remoteCatKey(s.Remote)]; ok {
+			return cat == sel
+		}
+	}
+	if s.ID <= 0 {
+		if cat, ok := cats.Titles[songTitleCatKey(s)]; ok {
+			return cat == sel
+		}
+		// A local loose .rb has no Remote; its phone copy is matched by the
+		// pack path recorded when the category was assigned.
+		if s.Remote != "" {
+			pack := s.Remote
+			if s.DirPack {
+				pack = path.Dir(s.Remote)
+			}
+			for k, p := range cats.Packs {
+				if p == pack {
+					return cats.Assign[k] == sel
+				}
+			}
+		}
 	}
 	// Songs whose manifest songId is not numeric (built-in demo packs) cannot
 	// be keyed by score id; use their packGroup as a fallback. Some of those
@@ -413,6 +441,11 @@ func (a *App) phoneDeleteCategory(id string) {
 			delete(cats.OrigGroups, key)
 		}
 	}
+	for key, cid := range cats.Titles {
+		if cid == id {
+			delete(cats.Titles, key)
+		}
+	}
 	out := cats.Categories[:0]
 	for _, c := range cats.Categories {
 		if c.ID != id {
@@ -454,77 +487,111 @@ func (a *App) phoneSetCategoryVisible(id string, visible bool) {
 // phoneAssignSong moves one song into a category ("" or categoryUncat means
 // uncategorized). Like every other switch this is local until 同步.
 func (a *App) phoneAssignSong(key, catID string) {
+	a.phoneAssignSongs([]string{key}, catID)
+}
+
+// phoneAssignSongs is the batch form used by Shift-selection. It updates the
+// whole mapping under one lock and filters once, so dragging a range does not
+// rebuild the list after every row.
+func (a *App) phoneAssignSongs(keys []string, catID string) {
+	if len(keys) == 0 {
+		return
+	}
 	if catID == categoryUncat {
 		catID = ""
 	}
 	a.mu.Lock()
 	songs := append([]Song(nil), a.songs...)
 	a.mu.Unlock()
+	byKey := make(map[string]Song, len(songs))
+	for _, s := range songs {
+		byKey[s.Key] = s
+	}
+
 	a.phone.mu.Lock()
 	cats := a.phone.cats
 	cats.ensure()
-	var song *Song
-	for i := range songs {
-		if songs[i].Key == key {
-			cp := songs[i]
-			song = &cp
-			break
-		}
-	}
-	if song == nil {
-		a.phone.mu.Unlock()
-		return
-	}
-	idKey := songCatKey(*song)
-	orig, hasOrig := cats.OrigGroups[idKey]
-	if !hasOrig || orig == "" {
-		orig = song.PackGroup
-	}
-	cats.OrigGroups[idKey] = orig
-	cats.Assign[idKey] = catID
-	if song.DirPack && song.Remote != "" {
-		cats.Packs[idKey] = path.Dir(song.Remote)
-	} else if strings.HasSuffix(strings.ToLower(song.Remote), ".rb") {
-		cats.Packs[idKey] = song.Remote
-	}
 	catName := ""
 	if catID != "" {
 		if cat := cats.byID(catID); cat != nil {
 			catName = cat.Name
 		}
 	}
-	// Packs whose song id could not be read (built-in demo packs) are matched
-	// by their packGroup; keep the local copy in step with the drag.
-	if rec := a.phone.lib.songByRemote(song.Remote, song.DirPack); rec != nil && song.ID <= 0 {
-		if catID != "" {
-			rec.PackGroup = catName
-		} else {
-			rec.PackGroup = orig
+	changed := 0
+	for _, key := range keys {
+		song, ok := byKey[key]
+		if !ok {
+			continue
 		}
+		idKey := songCatKey(song)
+		orig, hasOrig := cats.OrigGroups[idKey]
+		if !hasOrig || orig == "" {
+			orig = song.PackGroup
+		}
+		cats.OrigGroups[idKey] = orig
+		cats.Assign[idKey] = catID
+		if song.Remote != "" {
+			// The remote key is only a bridge for files that were just copied
+			// to the phone. Once a real song row is assigned, keep one entry
+			// per song so the category counter does not double-count it.
+			delete(cats.Assign, remoteCatKey(song.Remote))
+		}
+		if song.ID <= 0 && strings.TrimSpace(song.Title) != "" {
+			cats.Titles[songTitleCatKey(song)] = catID
+		}
+		if song.DirPack && song.Remote != "" {
+			cats.Packs[idKey] = path.Dir(song.Remote)
+		} else if strings.HasSuffix(strings.ToLower(song.Remote), ".rb") {
+			cats.Packs[idKey] = song.Remote
+		}
+		// Packs whose song id could not be read (built-in demo packs) are
+		// matched by their packGroup; keep the local copy in step with the drag.
+		if a.phone.lib != nil && song.ID <= 0 {
+			if rec := a.phone.lib.songByRemote(song.Remote, song.DirPack); rec != nil {
+				if catID != "" {
+					rec.PackGroup = catName
+				} else {
+					rec.PackGroup = orig
+				}
+			}
+		}
+		changed++
 	}
 	a.phone.cats = cats
 	a.phone.mu.Unlock()
-	a.touchLibrary(true)
-	if song.ID <= 0 {
-		a.mu.Lock()
-		for i := range a.songs {
-			if a.songs[i].Key == key {
-				if catID != "" {
-					a.songs[i].PackGroup = catName
-				} else {
-					a.songs[i].PackGroup = orig
-				}
-				break
-			}
-		}
-		a.mu.Unlock()
+	if changed == 0 {
+		return
 	}
+	a.touchLibrary(true)
+	a.mu.Lock()
+	for i := range a.songs {
+		song, ok := byKey[a.songs[i].Key]
+		if !ok || song.ID > 0 {
+			continue
+		}
+		if catID != "" {
+			a.songs[i].PackGroup = catName
+		} else {
+			idKey := songCatKey(song)
+			a.songs[i].PackGroup = cats.OrigGroups[idKey]
+		}
+	}
+	a.mu.Unlock()
 	a.applyFilter()
 	a.invalidate()
+	if len(keys) == 1 {
+		song := byKey[keys[0]]
+		if catName != "" {
+			a.setStatus("已把「"+song.Title+"」放进「"+catName+"」（点「同步」写入手机）", false)
+		} else {
+			a.setStatus("已把「"+song.Title+"」移出分类（点「同步」写入手机）", false)
+		}
+		return
+	}
 	if catName != "" {
-		a.setStatus("已把「"+song.Title+"」放进「"+catName+"」（点「同步」写入手机）", false)
+		a.setStatus(fmt.Sprintf("已把 %d 首放进「%s」（点「同步」写入手机）", changed, catName), false)
 	} else {
-		a.setStatus("已把「"+song.Title+"」移出分类（点「同步」写入手机）", false)
+		a.setStatus(fmt.Sprintf("已把 %d 首移出分类（点「同步」写入手机）", changed), false)
 	}
 }
 
@@ -539,6 +606,19 @@ func songCatKey(s Song) string {
 	return s.Key
 }
 
+// songTitleCatKey lets a loose .rb whose id cannot be parsed follow the phone
+// copy of the same file. Local scan and phone scan produce different Key
+// values, but the displayed title (usually the filename) is stable.
+func songTitleCatKey(s Song) string {
+	return "title:" + strings.ToLower(strings.TrimSpace(s.Title))
+}
+
+// remoteCatKey lets a category survive the gap between "file was just copied
+// to the phone" and "the phone scan has not produced a local library row yet".
+func remoteCatKey(remote string) string {
+	return "remote:" + strings.TrimSuffix(strings.TrimSpace(remote), "/")
+}
+
 func (a *App) phoneGroupName(s Song) string {
 	a.phone.mu.Lock()
 	defer a.phone.mu.Unlock()
@@ -546,6 +626,20 @@ func (a *App) phoneGroupName(s Song) string {
 	if id := cats.Assign[songCatKey(s)]; id != "" {
 		if c := cats.byID(id); c != nil {
 			return c.Name
+		}
+	}
+	if s.Remote != "" {
+		if id := cats.Assign[remoteCatKey(s.Remote)]; id != "" {
+			if c := cats.byID(id); c != nil {
+				return c.Name
+			}
+		}
+	}
+	if s.ID <= 0 {
+		if id := cats.Titles[songTitleCatKey(s)]; id != "" {
+			if c := cats.byID(id); c != nil {
+				return c.Name
+			}
 		}
 	}
 	if s.PackGroup != "" {

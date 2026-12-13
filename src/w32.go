@@ -19,66 +19,71 @@ var (
 )
 
 func unsafePointer(p *uint16) unsafe.Pointer { return unsafe.Pointer(p) }
-func unsafeSizeof(v interface{}) uintptr      { return unsafe.Sizeof(v) }
-func utf16ToString(buf []uint16) string       { return syscall.UTF16ToString(buf) }
+func unsafeSizeof(v interface{}) uintptr     { return unsafe.Sizeof(v) }
+func utf16ToString(buf []uint16) string      { return syscall.UTF16ToString(buf) }
 
 func ctrlDown() bool {
 	s, _, _ := pGetKeyState.Call(vkCtrl)
 	return uint16(s)&0x8000 != 0
 }
 
+func shiftDown() bool {
+	s, _, _ := pGetKeyState.Call(vkShift)
+	return uint16(s)&0x8000 != 0
+}
+
 var (
-	pRegisterClassExW  = user32.NewProc("RegisterClassExW")
-	pCreateWindowExW   = user32.NewProc("CreateWindowExW")
-	pDefWindowProcW    = user32.NewProc("DefWindowProcW")
-	pDestroyWindow     = user32.NewProc("DestroyWindow")
-	pPostQuitMessage   = user32.NewProc("PostQuitMessage")
-	pGetMessageW       = user32.NewProc("GetMessageW")
-	pTranslateMessage  = user32.NewProc("TranslateMessage")
-	pDispatchMessageW  = user32.NewProc("DispatchMessageW")
-	pShowWindow        = user32.NewProc("ShowWindow")
-	pUpdateWindow      = user32.NewProc("UpdateWindow")
-	pSetWindowTextW    = user32.NewProc("SetWindowTextW")
-	pGetWindowTextW    = user32.NewProc("GetWindowTextW")
-	pGetClientRect     = user32.NewProc("GetClientRect")
-	pInvalidateRect    = user32.NewProc("InvalidateRect")
-	pBeginPaint        = user32.NewProc("BeginPaint")
-	pEndPaint          = user32.NewProc("EndPaint")
-	pSetTimer          = user32.NewProc("SetTimer")
-	pKillTimer         = user32.NewProc("KillTimer")
-	pPostMessageW      = user32.NewProc("PostMessageW")
-	pSendMessageW      = user32.NewProc("SendMessageW")
-	pSetFocus          = user32.NewProc("SetFocus")
-	pGetFocus          = user32.NewProc("GetFocus")
-	pDragAcceptFiles   = shell32.NewProc("DragAcceptFiles")
-	pDragQueryFileW    = shell32.NewProc("DragQueryFileW")
-	pDragFinish        = shell32.NewProc("DragFinish")
-	pLoadCursorW       = user32.NewProc("LoadCursorW")
-	pLoadIconW         = user32.NewProc("LoadIconW")
-	pSetProcessDPIAware = user32.NewProc("SetProcessDpiAwarenessContext")
-	pGetDpiForWindow   = user32.NewProc("GetDpiForWindow")
-	pGetDpiForSystem   = user32.NewProc("GetDpiForSystem")
-	pAdjustWindowRectEx = user32.NewProc("AdjustWindowRectEx")
-	pSetWindowPos      = user32.NewProc("SetWindowPos")
-	pAdjustWindowRect  = user32.NewProc("AdjustWindowRect")
-	pMonitorFromWindow = user32.NewProc("MonitorFromWindow")
-	pGetMonitorInfoW   = user32.NewProc("GetMonitorInfoW")
-	pShowWindowAsync   = user32.NewProc("ShowWindow")
-	pGetSystemMetrics  = user32.NewProc("GetSystemMetrics")
-	pCreatePopupMenu   = user32.NewProc("CreatePopupMenu")
-	pDestroyMenu       = user32.NewProc("DestroyMenu")
-	pSetCursor         = user32.NewProc("SetCursor")
-	pScreenToClient    = user32.NewProc("ScreenToClient")
-	pGetCursorPos      = user32.NewProc("GetCursorPos")
-	pClientToScreen    = user32.NewProc("ClientToScreen")
-	pSetCapture        = user32.NewProc("SetCapture")
-	pReleaseCapture    = user32.NewProc("ReleaseCapture")
-	pGetKeyState       = user32.NewProc("GetKeyState")
-	pIsWindowVisible   = user32.NewProc("IsWindowVisible")
-	pRedrawWindow      = user32.NewProc("RedrawWindow")
-	pGetDC             = user32.NewProc("GetDC")
-	pReleaseDC         = user32.NewProc("ReleaseDC")
-	pSystemParametersInfoW = user32.NewProc("SystemParametersInfoW")
+	pRegisterClassExW             = user32.NewProc("RegisterClassExW")
+	pCreateWindowExW              = user32.NewProc("CreateWindowExW")
+	pDefWindowProcW               = user32.NewProc("DefWindowProcW")
+	pDestroyWindow                = user32.NewProc("DestroyWindow")
+	pPostQuitMessage              = user32.NewProc("PostQuitMessage")
+	pGetMessageW                  = user32.NewProc("GetMessageW")
+	pTranslateMessage             = user32.NewProc("TranslateMessage")
+	pDispatchMessageW             = user32.NewProc("DispatchMessageW")
+	pShowWindow                   = user32.NewProc("ShowWindow")
+	pUpdateWindow                 = user32.NewProc("UpdateWindow")
+	pSetWindowTextW               = user32.NewProc("SetWindowTextW")
+	pGetWindowTextW               = user32.NewProc("GetWindowTextW")
+	pGetClientRect                = user32.NewProc("GetClientRect")
+	pInvalidateRect               = user32.NewProc("InvalidateRect")
+	pBeginPaint                   = user32.NewProc("BeginPaint")
+	pEndPaint                     = user32.NewProc("EndPaint")
+	pSetTimer                     = user32.NewProc("SetTimer")
+	pKillTimer                    = user32.NewProc("KillTimer")
+	pPostMessageW                 = user32.NewProc("PostMessageW")
+	pSendMessageW                 = user32.NewProc("SendMessageW")
+	pSetFocus                     = user32.NewProc("SetFocus")
+	pGetFocus                     = user32.NewProc("GetFocus")
+	pDragAcceptFiles              = shell32.NewProc("DragAcceptFiles")
+	pDragQueryFileW               = shell32.NewProc("DragQueryFileW")
+	pDragFinish                   = shell32.NewProc("DragFinish")
+	pLoadCursorW                  = user32.NewProc("LoadCursorW")
+	pLoadIconW                    = user32.NewProc("LoadIconW")
+	pSetProcessDPIAware           = user32.NewProc("SetProcessDpiAwarenessContext")
+	pGetDpiForWindow              = user32.NewProc("GetDpiForWindow")
+	pGetDpiForSystem              = user32.NewProc("GetDpiForSystem")
+	pAdjustWindowRectEx           = user32.NewProc("AdjustWindowRectEx")
+	pSetWindowPos                 = user32.NewProc("SetWindowPos")
+	pAdjustWindowRect             = user32.NewProc("AdjustWindowRect")
+	pMonitorFromWindow            = user32.NewProc("MonitorFromWindow")
+	pGetMonitorInfoW              = user32.NewProc("GetMonitorInfoW")
+	pShowWindowAsync              = user32.NewProc("ShowWindow")
+	pGetSystemMetrics             = user32.NewProc("GetSystemMetrics")
+	pCreatePopupMenu              = user32.NewProc("CreatePopupMenu")
+	pDestroyMenu                  = user32.NewProc("DestroyMenu")
+	pSetCursor                    = user32.NewProc("SetCursor")
+	pScreenToClient               = user32.NewProc("ScreenToClient")
+	pGetCursorPos                 = user32.NewProc("GetCursorPos")
+	pClientToScreen               = user32.NewProc("ClientToScreen")
+	pSetCapture                   = user32.NewProc("SetCapture")
+	pReleaseCapture               = user32.NewProc("ReleaseCapture")
+	pGetKeyState                  = user32.NewProc("GetKeyState")
+	pIsWindowVisible              = user32.NewProc("IsWindowVisible")
+	pRedrawWindow                 = user32.NewProc("RedrawWindow")
+	pGetDC                        = user32.NewProc("GetDC")
+	pReleaseDC                    = user32.NewProc("ReleaseDC")
+	pSystemParametersInfoW        = user32.NewProc("SystemParametersInfoW")
 	pSetThreadDpiAwarenessContext = user32.NewProc("SetThreadDpiAwarenessContext")
 )
 
@@ -132,50 +137,52 @@ const (
 	srcCopy            = 0x00CC0020
 	idcArrow           = 32512
 	idiApplication     = 32512
-	spiGetWorkArea = 0x0030
+	spiGetWorkArea     = 0x0030
 
-	vkS      = 0x53
-	vkO      = 0x4F
-	vkCtrl   = 0x11
+	vkS     = 0x53
+	vkO     = 0x4F
+	vkA     = 0x41
+	vkCtrl  = 0x11
+	vkShift = 0x10
 
-	wmDestroy          = 0x0002
-	wmCreate           = 0x0001
-	wmSize             = 0x0005
-	wmActivate         = 0x0006
-	wmSetFocus         = 0x0007
-	wmKillFocus        = 0x0008
-	wmPaint            = 0x000F
-	wmClose            = 0x0010
-	wmEraseBkgnd       = 0x0014
-	wmGetMinMaxInfo    = 0x0024
-	wmTimer            = 0x0113
-	wmCommand          = 0x0111
-	wmCtlColorEdit     = 0x0133
-	wmKeyDown          = 0x0100
-	wmKeyUp            = 0x0101
-	wmChar             = 0x0102
-	wmMouseMove        = 0x0200
-	wmLButtonDown      = 0x0201
-	wmLButtonUp        = 0x0202
-	wmMouseWheel       = 0x020A
-	wmDropFiles        = 0x0233
-	wmDpiChanged       = 0x02E0
-	wmMouseLeave       = 0x02A3
-	wmApp              = 0x8000
-	wmSetCursor        = 0x0020
-	enChange           = 0x0300
-	enSetFocus         = 0x0100
-	enKillFocus        = 0x0200
-	biReturnOnlyDirs   = 0x0001
-	biNewDialogStyle   = 0x0040
-	biEditBox          = 0x0010
-	vkEscape           = 0x1B
-	vkReturn           = 0x0D
-	vkSpace            = 0x20
-	vkUp               = 0x26
-	vkDown             = 0x28
-	vkLeft             = 0x25
-	vkRight            = 0x27
+	wmDestroy        = 0x0002
+	wmCreate         = 0x0001
+	wmSize           = 0x0005
+	wmActivate       = 0x0006
+	wmSetFocus       = 0x0007
+	wmKillFocus      = 0x0008
+	wmPaint          = 0x000F
+	wmClose          = 0x0010
+	wmEraseBkgnd     = 0x0014
+	wmGetMinMaxInfo  = 0x0024
+	wmTimer          = 0x0113
+	wmCommand        = 0x0111
+	wmCtlColorEdit   = 0x0133
+	wmKeyDown        = 0x0100
+	wmKeyUp          = 0x0101
+	wmChar           = 0x0102
+	wmMouseMove      = 0x0200
+	wmLButtonDown    = 0x0201
+	wmLButtonUp      = 0x0202
+	wmMouseWheel     = 0x020A
+	wmDropFiles      = 0x0233
+	wmDpiChanged     = 0x02E0
+	wmMouseLeave     = 0x02A3
+	wmApp            = 0x8000
+	wmSetCursor      = 0x0020
+	enChange         = 0x0300
+	enSetFocus       = 0x0100
+	enKillFocus      = 0x0200
+	biReturnOnlyDirs = 0x0001
+	biNewDialogStyle = 0x0040
+	biEditBox        = 0x0010
+	vkEscape         = 0x1B
+	vkReturn         = 0x0D
+	vkSpace          = 0x20
+	vkUp             = 0x26
+	vkDown           = 0x28
+	vkLeft           = 0x25
+	vkRight          = 0x27
 )
 
 type point struct{ X, Y int32 }

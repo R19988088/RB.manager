@@ -157,10 +157,12 @@ type App struct {
 	newCategoryMode bool
 	folderMenuOpen  bool
 	dragKey         string
+	dragKeys        []string
 	dragActive      bool
 	dragStartX      float64
 	dragStartY      float64
 	dragCat         string
+	selAnchor       int
 	dropCat         string
 	dropAppend      bool
 
@@ -209,6 +211,7 @@ func newApp() *App {
 		thumbs:       map[string]*gdipImage{},
 		hoverRow:     -1,
 		sel:          -1,
+		selAnchor:    -1,
 		scroll:       0,
 		scale:        1,
 		pendingPlay:  -1,
@@ -593,6 +596,7 @@ func (a *App) applyFilter() {
 	if a.sel < 0 && len(a.filtered) > 0 {
 		a.sel = 0
 	}
+	a.selAnchor = a.sel
 	sort.SliceStable(a.filtered, func(i, j int) bool {
 		x, y := songs[a.filtered[i]], songs[a.filtered[j]]
 		switch a.sortMode {
@@ -625,6 +629,44 @@ func (a *App) currentSong() (Song, bool) {
 		return Song{}, false
 	}
 	return a.songs[idx], true
+}
+
+// selectionRange is inclusive. Shift-click keeps the anchor and moves sel, so
+// every row between them is selected.
+func (a *App) selectionRange() (int, int) {
+	lo, hi := a.sel, a.sel
+	if a.selAnchor >= 0 && a.selAnchor < len(a.filtered) {
+		if a.selAnchor < lo {
+			lo = a.selAnchor
+		}
+		if a.selAnchor > hi {
+			hi = a.selAnchor
+		}
+	}
+	if lo < 0 {
+		lo = 0
+	}
+	if hi >= len(a.filtered) {
+		hi = len(a.filtered) - 1
+	}
+	return lo, hi
+}
+
+func (a *App) selectedSongKeys() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	lo, hi := a.selectionRange()
+	if lo < 0 || hi < lo || hi >= len(a.filtered) {
+		return nil
+	}
+	keys := make([]string, 0, hi-lo+1)
+	for i := lo; i <= hi; i++ {
+		idx := a.filtered[i]
+		if idx >= 0 && idx < len(a.songs) {
+			keys = append(keys, a.songs[idx].Key)
+		}
+	}
+	return keys
 }
 
 func (a *App) songByKey(key string) (Song, bool) {

@@ -894,13 +894,16 @@ func (a *App) drawLibraryRows(g *gfx) {
 	if endIdx > len(a.filtered) {
 		endIdx = len(a.filtered)
 	}
+	selLo, selHi := a.selectionRange()
 	for vi := startIdx; vi < endIdx; vi++ {
 		song := songsAll[a.filtered[vi]]
 		y := L.list.Y + float64(vi)*rowH - a.scroll
 		r := rct{L.list.X + 6, y + 3, L.list.W - 12, rowH - 6}
-		if vi == a.sel {
+		if vi >= selLo && vi <= selHi {
 			g.fillRound(r, 12, ac(79, 227, 255, 26))
-			g.strokeRound(r, 12, ac(120, 220, 255, 80), 1)
+			if vi == a.sel {
+				g.strokeRound(r, 12, ac(120, 220, 255, 80), 1)
+			}
 			g.fillRound(rct{r.X, r.Y + 14, 3, r.H - 28}, 2, colCyan)
 		} else if vi == a.hoverRow {
 			g.fillRound(r, 12, white(8))
@@ -1153,8 +1156,8 @@ func (a *App) drawPhoneFolderEmpty(g *gfx) {
 	g.fillRound(r, 14, ac(40, 90, 140, 10))
 	g.strokeRound(r, 14, ac(90, 140, 200, 60), 1)
 	g.text("这个文件夹里没有 .rb 曲包", rct{r.X, r.Y + 44, r.W, 22}, 11.5, true, colMuted, 1, 1)
-	g.text("点上面的「＋」新建文件夹，", rct{r.X, r.Y + 72, r.W, 18}, 9.5, false, colDim, 1, 1)
-	g.text("或用「‹」回到上层目录", rct{r.X, r.Y + 92, r.W, 18}, 9.5, false, colDim, 1, 1)
+	g.text("把 .rb 曲包直接拖到这里，", rct{r.X, r.Y + 72, r.W, 18}, 9.5, false, colDim, 1, 1)
+	g.text("或用「＋」新建文件夹 /「‹」回到上层", rct{r.X, r.Y + 92, r.W, 18}, 9.5, false, colDim, 1, 1)
 }
 
 func (a *App) smallButton(g *gfx, r rct, label string, primary bool) {
@@ -1671,7 +1674,12 @@ func phoneInfoGeometry(e rct) (x, w, topY, fieldW float64, rects map[string]rct)
 
 func (a *App) phoneInfoEditable() bool {
 	s, ok := a.currentSong()
-	return ok && s.DirPack
+	if !ok {
+		return false
+	}
+	// Directory packs carry a manifest.json; loose .rb packs carry the same
+	// fields in their embedded info plist. Both can be edited on the phone.
+	return s.DirPack || s.Remote != ""
 }
 
 func (a *App) groupMenuRows() []categoryRow {
@@ -1734,7 +1742,7 @@ func (a *App) drawPhoneInfo(g *gfx) {
 
 	g.text("歌曲信息", rct{e.X + 22, e.Y + 14, 180, 26}, 15, true, colText, 0, 1)
 	song, ok := a.currentSong()
-	if ok && song.DirPack {
+	if ok && a.phoneInfoEditable() {
 		btn := a.layout.btnPhoneSave
 		g.fillRound(btn, 8, ac(79, 227, 255, 18))
 		g.strokeRound(btn, 8, ac(79, 227, 255, 90), 1)
@@ -2220,6 +2228,15 @@ func (a *App) onMouseMove(x, y float64) {
 
 func (a *App) onMouseDown(x, y float64) {
 	a.pressID = ""
+	// Clicking the custom-drawn list/category rail must take keyboard focus
+	// away from the search EDIT control, otherwise Ctrl+A selects search text
+	// instead of the song list. Do it after the click is handled so activation
+	// has already completed.
+	defer func() {
+		if !a.layout.search.contains(x, y) {
+			pSetFocus.Call(a.hwnd)
+		}
+	}()
 	if a.newFolderMode {
 		switch {
 		case a.layout.newFolderOK.contains(x, y):
@@ -2347,8 +2364,25 @@ func (a *App) onMouseDown(x, y float64) {
 	case a.layout.list.contains(x, y) && !(a.phoneMode && !a.phoneListReady()):
 		idx := int((y - a.layout.list.Y + a.scroll) / 64)
 		if idx >= 0 && idx < len(a.filtered) {
-			a.sel = idx
-			a.loadSelection(false)
+			keepRange := false
+			if !shiftDown() && a.selAnchor >= 0 && a.selAnchor < len(a.filtered) {
+				// Pressing inside an existing Shift range starts a drag of the
+				// whole selection. Do not collapse to the row under the cursor,
+				// or only that one song would move.
+				lo, hi := a.selectionRange()
+				keepRange = hi > lo && idx >= lo && idx <= hi
+			}
+			if shiftDown() && a.selAnchor >= 0 && a.selAnchor < len(a.filtered) {
+				// Keep the first click as the anchor; the row under the
+				// cursor becomes the other end of the range.
+				a.sel = idx
+			} else if !keepRange {
+				a.selAnchor = idx
+				a.sel = idx
+			}
+			if !keepRange {
+				a.loadSelection(false)
+			}
 			a.invalidate()
 			a.pressID = "list"
 			a.mu.Lock()
@@ -2356,6 +2390,10 @@ func (a *App) onMouseDown(x, y float64) {
 				a.dragKey = a.songs[si].Key
 			}
 			a.mu.Unlock()
+			a.dragKeys = a.selectedSongKeys()
+			if len(a.dragKeys) == 0 && a.dragKey != "" {
+				a.dragKeys = []string{a.dragKey}
+			}
 			a.dragStartX, a.dragStartY = x, y
 			a.dragActive = false
 			a.dragCat = ""
@@ -2364,14 +2402,24 @@ func (a *App) onMouseDown(x, y float64) {
 }
 
 func (a *App) onMouseUp(x, y float64) {
+	if !a.layout.search.contains(x, y) {
+		pSetFocus.Call(a.hwnd)
+	}
+	keys := append([]string(nil), a.dragKeys...)
+	if len(keys) == 0 && a.dragKey != "" {
+		keys = []string{a.dragKey}
+	}
+	cat := a.dragCat
+	active := a.dragActive
 	defer func() {
 		a.dragKey = ""
+		a.dragKeys = nil
 		a.dragActive = false
 		a.dragCat = ""
 	}()
 	if a.pressID == "list" {
-		if a.dragActive && a.dragCat != "" && a.dragKey != "" {
-			a.phoneAssignSong(a.dragKey, a.dragCat)
+		if active && cat != "" && len(keys) > 0 {
+			a.phoneAssignSongs(keys, cat)
 		}
 		return
 	}
@@ -2646,6 +2694,18 @@ func (a *App) onWheel(x, y float64, delta int) {
 	a.invalidateRect(a.layout.list)
 }
 
+func (a *App) selectAllSongs() {
+	if len(a.filtered) == 0 {
+		return
+	}
+	a.selAnchor = 0
+	a.sel = len(a.filtered) - 1
+	a.ensureVisible(a.sel)
+	a.loadSelection(false)
+	a.invalidate()
+	a.setStatus(fmt.Sprintf("已全选 %d 首歌曲", len(a.filtered)), false)
+}
+
 func (a *App) onKey(vk int) {
 	switch vk {
 	case vkSpace:
@@ -2654,6 +2714,7 @@ func (a *App) onKey(vk int) {
 	case vkUp:
 		if a.sel > 0 {
 			a.sel--
+			a.selAnchor = a.sel
 			a.ensureVisible(a.sel)
 			a.loadSelection(false)
 			a.invalidate()
@@ -2661,6 +2722,7 @@ func (a *App) onKey(vk int) {
 	case vkDown:
 		if a.sel < len(a.filtered)-1 {
 			a.sel++
+			a.selAnchor = a.sel
 			a.ensureVisible(a.sel)
 			a.loadSelection(false)
 			a.invalidate()
@@ -2707,15 +2769,32 @@ func (a *App) onDrop(hdrop uintptr) {
 	// are assigned to this category (empty means 全部曲目, no assignment).
 	a.dropCat = ""
 	a.dropAppend = a.phoneMode
-	if a.phoneMode && a.layout.catRail.W > 0 {
+	var x, y float64
+	if a.phoneMode {
 		var pt point
 		pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 		pScreenToClient.Call(a.hwnd, uintptr(unsafe.Pointer(&pt)))
-		x, y := float64(pt.X)/a.scale, float64(pt.Y)/a.scale
-		if a.layout.catRail.contains(x, y) {
-			if _, row, ok := a.categoryRowAt(x, y); ok && row.ID != "" && row.ID != categoryUncat {
-				a.dropCat = row.ID
+		x, y = float64(pt.X)/a.scale, float64(pt.Y)/a.scale
+	}
+	// In the phone browser a drop is a copy to the phone, never a local
+	// library import: a full import would leave phone mode and the phone copy
+	// would stay unassigned. Dropping on a category copies and assigns.
+	if a.phoneMode && a.phoneConnected() && !a.folderMenuOpen && !a.newFolderMode {
+		if a.layout.catRail.W > 0 && a.layout.catRail.contains(x, y) {
+			if _, row, ok := a.categoryRowAt(x, y); ok && row.ID != "" {
+				a.dropAppend = false
+				if row.ID == categoryUncat {
+					a.phoneUploadPaths(paths)
+				} else {
+					a.phoneUploadPathsToCategory(paths, row.ID)
+				}
+				return
 			}
+		}
+		if a.layout.list.contains(x, y) {
+			a.dropAppend = false
+			a.phoneUploadPaths(paths)
+			return
 		}
 	}
 	a.openPaths(paths)

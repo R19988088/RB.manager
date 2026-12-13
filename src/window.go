@@ -220,6 +220,10 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		a.onWheel(float64(pt.X)/a.scale, float64(pt.Y)/a.scale, delta)
 		return 0
 	case wmKeyDown:
+		if wp == vkA && ctrlDown() {
+			a.selectAllSongs()
+			return 0
+		}
 		if wp == vkS && ctrlDown() {
 			a.save()
 			return 0

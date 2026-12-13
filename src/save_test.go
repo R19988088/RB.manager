@@ -25,8 +25,35 @@ func copyFile(t *testing.T, src, dst string) {
 	}
 }
 
+func TestWriteLoosePackInfoLocal(t *testing.T) {
+	src := `E:\下载\动感弹珠 rb 谱面\RBHOT AC colette PACK\→unfinished→.rb`
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "100000688.rb")
+	copyFile(t, src, dst)
+
+	in := Info{Title: "Loose Edited", Artist: "Editor", BpmMin: 120, BpmMax: 128, Basic: 2, Medium: 5, Hard: 8}
+	if err := writeLoosePackInfo("", "", "/sdcard/rb/songs/100000688.rb", dst, in); err != nil {
+		t.Fatal(err)
+	}
+	o, err := openPackage(pkgRef{Path: dst})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl, got, err := o.info()
+	o.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Title != in.Title || got.Artist != in.Artist {
+		t.Fatalf("saved %q/%q, want %q/%q", got.Title, got.Artist, in.Title, in.Artist)
+	}
+	if pl.GetInt("BpmMax") != 128 {
+		t.Fatalf("bpm max=%d, want 128", pl.GetInt("BpmMax"))
+	}
+}
+
 func TestSaveRoundTrip(t *testing.T) {
-	src := `E:\下载\动感弹珠 铺面\RBHOT AC colette PACK\100000688.rb`
+	src := `E:\下载\动感弹珠 rb 谱面\RBHOT AC colette PACK\→unfinished→.rb`
 	dir := t.TempDir()
 	dst := filepath.Join(dir, "100000688.rb")
 	copyFile(t, src, dst)
@@ -43,6 +70,7 @@ func TestSaveRoundTrip(t *testing.T) {
 	}
 	o.Close()
 	t.Logf("before: %q key=%d", info.Title, keyIdx)
+	origTitle := info.Title
 
 	info.Title = "Nostalgia Is Lost (Edited)"
 	info.BpmMax = 174
@@ -84,8 +112,8 @@ func TestSaveRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("backup unreadable: %v", err)
 	}
-	if got := infoFromPlist(prevPlist).Title; got != "Nostalgia Is Lost" {
-		t.Fatalf("backup holds %q, want the original title", got)
+	if got := infoFromPlist(prevPlist).Title; got != origTitle {
+		t.Fatalf("backup holds %q, want the original title %q", got, origTitle)
 	}
 	var backups []string
 	for _, f := range o2.zr.File {
