@@ -13,6 +13,7 @@
 - **手机分类**：连接手机后自动读取游戏「曲包分组」，在左侧分类栏生成同名分类；也可以新建、删除分类，把歌曲缩略图拖进分类，或把分类开关关掉。分类名会写进曲包 `manifest.json` 的 `packGroup`，游戏「曲包分组」里能看到；关掉的分类会在改包 APK 里隐藏，曲包文件本身不删。
 - **曲库和开关都在本地**：曲库清单、分类关系、每一首歌和每一个分类的显示开关都存在 `%LOCALAPPDATA%\RBManager\library\手机序列号.json`；改开关只改这份本地文件，点「同步」才一次性写进手机。手机没连时照样能翻曲库、看信息、点开关（见下面「本地曲库与同步」）。
 - **编辑并保存**：右侧信息全部可改，点「保存并覆盖源文件」直接写回原来的 `.rb`，并且**在压缩包内自动留备份**。
+- **谱面解密另存**：导入 / 打开曲包后，后台自动把每个 `.rb` 里加密的 `note_bas` / `note_med` / `note_har` 解密成明文 RBFF，按歌名存到 `%LOCALAPPDATA%\RBManager\decrypted\<歌名>\*.rbff`；**不改源包**，已经存过的直接跳过（见下面「谱面解密另存」）。
 
 ## 怎么用
 
@@ -135,6 +136,35 @@
 
 这些包不会进曲库，顶部统计里会显示「N 个无法读取」，不会被静默忽略。
 
+### 谱面解密另存（RBFF）
+
+数据格式和口令/解密算法参照 [LingFeng-bbben/reflect-beat-plus-rb-format](https://github.com/LingFeng-bbben/reflect-beat-plus-rb-format)（`csharp/RbDecrypt.cs`）核对过，同一套 BFCodec 口令、同一个 RBFF 规格。
+
+**导入即导出**：拖入文件夹 / 压缩包、右上角「打开文件夹 / 打开文件」、带路径启动、手机曲库导入到本地，解析完曲库后后台都会把这一批曲包里加密的 `note_bas` / `note_med` / `note_har` 解密出来，以明文 RBFF（`.rbff`）另存到：
+
+```
+%LOCALAPPDATA%\RBManager\decrypted\<歌名>\note_bas.rbff
+                                              \note_med.rbff
+                                              \note_har.rbff
+```
+
+- 只写新文件，**不碰源 `.rb`**（源包保持原来的加密状态，游戏照常认）；
+- 已经存过且非空的 `.rbff` 直接跳过，重复导入同一批曲包只是几次 `os.Stat`；
+- 打不开 / 没有可解密谱面的包（比如 `=RBHOT=` 封装、第三把口令的包）计入失败，不会写半个文件；
+- 状态栏会提示「已自动保存 N 首解密谱面（M 个 .rbff）→ 目录」，同时写进日志 `chart export: songs=… files=… skipped=… failed=…`；
+- 输出根目录可以用环境变量 `RB_DECRYPT_DIR` 改；一首歌一个文件夹，用 `.rb` 文件名（大 PACK 里是内嵌成员名）去掉扩展名，非法字符替换成 `_`。
+
+想整批导出也可以不开界面：
+
+```powershell
+.\RBManager.exe -decrypt "E:\下载\动感弹珠 rb 谱面\RBHOT AC 初代 PACK"
+.\RBManager.exe -decrypt -o "D:\decrypted" "某个.zip" "某个文件夹"
+```
+
+实测（`-decrypt`，冷缓存）：初代 PACK 103 个包 → 101 首 / 303 个 `.rbff`，失败 2 首，约 0.2 秒；`RBHOT AC groovin!! PACK.zip`（923MB）→ 309 首 / 927 个 `.rbff`，18 秒；`special.zip`（2.18GB）→ 486 首 / 1458 个 `.rbff`，失败 194 首（`=RBHOT=` 那批），42 秒。再跑一遍全部跳过。
+
+**支持的谱面版本**：v10–v14、v20（v20 在 v10+ 头之后还多 4 条 36 字节的 lane / fly-time 记录），以及初代 v6 / v7。v7 是定长结构——32 字节头 + 每个音符 40 字节（`spawn` / `travel` 帧、所属轨与音符、左右面板、类型、长条按帧的长度），没有 tempo / slide 表；`RBHOT AC 初代 PACK` 里的 `Shiny Sky`、`サマータイム！！` 和 `RBHOT AC SPECIAL PACK` 里的 `Survival games (DiGiTAL LiVE Ver.)` 就是 v7，之前报「铺面版本 7 暂不支持」，现在能正常预览了。v7 没有写轨道，预览用确定性的规则布轨。全曲库 4752 个谱面实测解析 0 错误（v11 1324、v13 1499、v14 1920、v7 9）。
+
 ## 自己编译
 
 需要 Go 1.22+ 和 MinGW-w64（提供 gcc/g++/windres）。
@@ -168,13 +198,14 @@ go build -o rbtest.exe . ; .\rbtest.exe -selftest "某个.rb"   # 解析信息
 - **换歌**：一次开包读出 plist + 封面 + 当前难度谱面 + 音频，结果进内存 LRU 缓存（80 首），并预取下一首；点歌先用扫描到的元信息立刻铺满界面，细节随后补上。解密过的条目另存一份到磁盘（`dec/`），跨进程复用。
 - **读包缓存**：压缩包里的内嵌 `.rb` 解压后在内存里留最近 6 份，大 PACK 里换歌不用反复解同一个成员；明文包直接读，加密包第一次解密、之后走磁盘缓存。
 - **DPI**：manifest 声明 PerMonitorV2，窗口按 `GetDpiForWindow` 重算 1500×920 逻辑客户区，175% 屏上字和线都是清晰的物理像素。
-- **源文件**：`bf.go`/`bf_tables.go` 加密，`plist.go` plist，`pkg.go` 包读写与备份，`chart.go` 铺面解析，`cgbi.go` 封面，`app.go` 状态与扫描，`ui.go` 绘制与交互；手机相关在 `adb.go`（adb 封装）、`phone.go`（设备/文件夹/曲库）、`score.go`（成绩模型与解析）、`categories.go`（分类与隐藏标记）、`sqlite.go`（纯 Go 只读 SQLite）。
+- **源文件**：`bf.go`/`bf_tables.go` 加密，`plist.go` plist，`pkg.go` 包读写与备份，`chart.go` 铺面解析（v6/v7/v10–v14/v20），`chartexport.go` 谱面解密另存与 `-decrypt`，`cgbi.go` 封面，`app.go` 状态与扫描，`ui.go` 绘制与交互；手机相关在 `adb.go`（adb 封装）、`phone.go`（设备/文件夹/曲库）、`score.go`（成绩模型与解析）、`categories.go`（分类与隐藏标记）、`sqlite.go`（纯 Go 只读 SQLite）。
 
 ## 已知限制
 
 - 铺面预览只是「看一眼分布」，不做判定线动画和打击音。
 - `free` 类谱面在文件里没有写死轨道（轨道交给游戏随机），预览用固定规则布轨，所以和游戏里实际跑的可能不完全一样，但疏密和节奏是对得上的。
 - 保存时如果曲包正被别的程序占用（比如解压软件开着），会提示写入失败，关掉再存即可。
+- 谱面解密另存只导出能解的包：第三把口令和 `=RBHOT=` 封装的包解不开，计入失败数（参考仓库同样解不了）。v6 的结构是按 v7 推断的，手头没有真实 v6 样本。
 - 手机模式不改曲包和成绩；分类功能会写 `/sdcard/rb/categories.json`，并在关闭分类显示时写曲包 `.hidden` 或把单文件 `.rb` 改名为 `.rb.hidden`。删除分类或重新打开显示会恢复。
 - 手机曲库同时支持单文件 `.rb` 和改包版的文件夹曲库（`manifest.json`）。文件夹曲库会读取 `media/jacket.png` 封面和 `media/audio.m4a` 音频，选中歌曲时按需把音频拉到本地缓存；但目前不显示铺面预览，也不能在管理工具里编辑保存。
 - 手机成绩能否读到取决于游戏把文件放在哪：改包版直接读 `/sdcard/rb/scores/reflectbeat.xml`；原版外部目录可直接读，内部目录需要 root 或 debuggable 包。

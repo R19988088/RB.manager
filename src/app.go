@@ -131,11 +131,12 @@ type App struct {
 	seeking      bool
 	pendingPlay  int // >=0: start playback here once the audio finishes unpacking
 
-	detailGen   int32
-	detailBusy  bool
-	detailCh    chan detailMsg
-	detailCache map[string]*detail
-	detailOrder []string
+	detailGen      int32
+	chartExportGen int32
+	detailBusy     bool
+	detailCh       chan detailMsg
+	detailCache    map[string]*detail
+	detailOrder    []string
 
 	scroll       float64
 	scrollTarget float64
@@ -360,6 +361,10 @@ func (a *App) openPaths(paths []string) {
 			a.dropCat = ""
 		}
 		a.post(wmApp + 1)
+
+		// 导入完成：后台把这一批曲包里加密的谱面解密出来，另存为明文 .rbff（不碰源包）。
+		gen := atomic.AddInt32(&a.chartExportGen, 1)
+		go a.autoExportCharts(gen, refs)
 	}()
 }
 

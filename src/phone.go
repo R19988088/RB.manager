@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -1308,6 +1309,21 @@ func (a *App) phoneUploadPathsToCategory(paths []string, catID string) {
 		a.phone.uploadRemotes = uploaded
 		a.phone.mu.Unlock()
 		a.startPhoneScan()
+		// 导入到手机曲库的这批曲包，也顺手把解密后的谱面存一份到本地。
+		if len(packs) > 0 {
+			gen := atomic.AddInt32(&a.chartExportGen, 1)
+			go func(list []string, gen int32) {
+				var refs []pkgRef
+				for _, p := range list {
+					if rs, err := collectRefs(p, func(int) {}); err == nil {
+						refs = append(refs, rs...)
+					}
+				}
+				if len(refs) > 0 {
+					a.autoExportCharts(gen, refs)
+				}
+			}(packs, gen)
+		}
 	}()
 }
 

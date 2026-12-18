@@ -33,5 +33,6 @@ scan_all.txt
 repack/
 _repack/
 reflecbeat-rs/
+rbformat-ref/
 manager-*.png
 *.exe.bak

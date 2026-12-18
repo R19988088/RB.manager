@@ -34,8 +34,11 @@ func runUI(initial []string) {
 	globalApp = a
 	a.createWindow()
 	// The phone shelf is the default view; it also restores the local copy
-	// when the cable is not connected.
-	a.setPhoneMode(true)
+	// when the cable is not connected. When a folder was passed on the command
+	// line, stay on the PC library so the background import lands in view.
+	if len(initial) == 0 {
+		a.setPhoneMode(true)
+	}
 	a.messageLoop()
 }
 
