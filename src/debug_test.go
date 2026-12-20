@@ -7,7 +7,7 @@ import (
 )
 
 func TestPlistPlain(t *testing.T) {
-	cl, err := zip.OpenReader(`E:\下载\动感弹珠 rb 谱面\RBHOT AC colette PACK\→unfinished→.rb`)
+	cl, err := zip.OpenReader(songFixture(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +31,7 @@ func TestPlistPlain(t *testing.T) {
 }
 
 func TestBfKnown(t *testing.T) {
-	cl, err := zip.OpenReader(`E:\下载\动感弹珠 rb 谱面\RBHOT AC colette PACK\→unfinished→.rb`)
+	cl, err := zip.OpenReader(songFixture(t))
 	if err != nil {
 		t.Fatal(err)
 	}

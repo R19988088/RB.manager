@@ -8,6 +8,22 @@ import (
 	"testing"
 )
 
+// songFixture returns a real package used by the round-trip tests. It moved when the library got
+// re-organised, so try the known locations and skip when none of them exists.
+func songFixture(t *testing.T) string {
+	t.Helper()
+	for _, c := range []string{
+		`E:\下载\动感弹珠 rb 谱面\合集\→unfinished→.rb`,
+		`E:\下载\动感弹珠 rb 谱面\RBHOT AC colette PACK\→unfinished→.rb`,
+	} {
+		if _, err := os.Stat(c); err == nil {
+			return c
+		}
+	}
+	t.Skip("fixture →unfinished→.rb not found (library layout changed)")
+	return ""
+}
+
 func copyFile(t *testing.T, src, dst string) {
 	t.Helper()
 	in, err := os.Open(src)
@@ -26,7 +42,7 @@ func copyFile(t *testing.T, src, dst string) {
 }
 
 func TestWriteLoosePackInfoLocal(t *testing.T) {
-	src := `E:\下载\动感弹珠 rb 谱面\RBHOT AC colette PACK\→unfinished→.rb`
+	src := songFixture(t)
 	dir := t.TempDir()
 	dst := filepath.Join(dir, "100000688.rb")
 	copyFile(t, src, dst)
@@ -53,7 +69,7 @@ func TestWriteLoosePackInfoLocal(t *testing.T) {
 }
 
 func TestSaveRoundTrip(t *testing.T) {
-	src := `E:\下载\动感弹珠 rb 谱面\RBHOT AC colette PACK\→unfinished→.rb`
+	src := songFixture(t)
 	dir := t.TempDir()
 	dst := filepath.Join(dir, "100000688.rb")
 	copyFile(t, src, dst)

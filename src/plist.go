@@ -21,6 +21,7 @@ const (
 	pvBool
 	pvData
 	pvDate
+	pvXML // nested <dict>/<array> kept as raw XML
 )
 
 type PVal struct {
@@ -182,8 +183,51 @@ func readPVal(dec *xml.Decoder, se xml.StartElement) (PVal, error) {
 			return PVal{}, err
 		}
 		return PVal{Kind: pvDate, Str: s}, nil
+	case "dict", "array":
+		raw, err := captureXML(dec, se)
+		if err != nil {
+			return PVal{}, err
+		}
+		return PVal{Kind: pvXML, Str: raw}, nil
 	}
 	return PVal{}, fmt.Errorf("plist: unsupported element <%s>", se.Name.Local)
+}
+
+// captureXML re-serialises a nested plist container (e.g. the "Options" dict) so that it survives
+// an edit-save round trip untouched.
+func captureXML(dec *xml.Decoder, se xml.StartElement) (string, error) {
+	var b strings.Builder
+	writeStart := func(e xml.StartElement) {
+		b.WriteByte('<')
+		b.WriteString(e.Name.Local)
+		for _, a := range e.Attr {
+			b.WriteByte(' ')
+			b.WriteString(a.Name.Local)
+			b.WriteString(`="`)
+			b.WriteString(xmlEscape(a.Value))
+			b.WriteByte('"')
+		}
+		b.WriteByte('>')
+	}
+	writeStart(se)
+	depth := 1
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			return "", err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			writeStart(t)
+			depth++
+		case xml.EndElement:
+			b.WriteString("</" + t.Name.Local + ">")
+			depth--
+		case xml.CharData:
+			b.WriteString(xmlEscape(string(t)))
+		}
+	}
+	return b.String(), nil
 }
 
 func xmlEscape(s string) string {
@@ -241,6 +285,10 @@ func (p *Plist) Bytes() []byte {
 			b.WriteString("\t<date>")
 			b.WriteString(xmlEscape(e.Val.Str))
 			b.WriteString("</date>\n")
+		case pvXML:
+			b.WriteString("\t")
+			b.WriteString(e.Val.Str)
+			b.WriteString("\n")
 		}
 	}
 	b.WriteString("</dict>\n</plist>\n")
